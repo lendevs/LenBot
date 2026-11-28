@@ -9,7 +9,7 @@
         "LEN5010"
       ],
       "license": "AGPL-3.0-only",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "interface": 1,
       "requires_lenbot": ">=0.2,<1",
       "category": "工作工具",
@@ -30,7 +30,7 @@
       ],
       "install": "git",
       "repository": "https://github.com/lendevs/lenbot-plugin-group-digest",
-      "ref": "97cb5a26b47d4c59e0c05b92dadd95ed8f1dc37a",
+      "ref": "95c04edea082f63c89c888295cd306ea4fa1adeb",
       "permissions": [
         "send",
         "history",
@@ -77,7 +77,7 @@
         "LEN5010"
       ],
       "license": "AGPL-3.0-or-later",
-      "version": "1.5.0",
+      "version": "1.5.2",
       "interface": 1,
       "requires_lenbot": ">=0.2.4,<1",
       "category": "内容查询",
@@ -95,7 +95,7 @@
       ],
       "install": "git",
       "repository": "https://github.com/lendevs/lenbot-plugin-bilibili",
-      "ref": "d6407b5c064e16ad04c717097e69741204467b65",
+      "ref": "82e5e4bb0c4e20b97eb2f518c9abeffbc0d65771",
       "permissions": [
         "send",
         "events",
