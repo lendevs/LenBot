@@ -77,7 +77,7 @@
         "LEN5010"
       ],
       "license": "AGPL-3.0-or-later",
-      "version": "1.5.2",
+      "version": "1.5.3",
       "interface": 1,
       "requires_lenbot": ">=0.2.4,<1",
       "category": "内容查询",
@@ -95,7 +95,7 @@
       ],
       "install": "git",
       "repository": "https://github.com/lendevs/lenbot-plugin-bilibili",
-      "ref": "82e5e4bb0c4e20b97eb2f518c9abeffbc0d65771",
+      "ref": "9acaf6af905604c30c4921f968564dc6c5918ddf",
       "permissions": [
         "send",
         "events",
