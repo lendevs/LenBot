@@ -1,7 +1,7 @@
 """Public local plugin harness: real lifecycle and KV, captured simulated delivery."""
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import asyncio
 import shutil
@@ -14,7 +14,7 @@ from .next.config import HostConfig
 from .next.platform.identity import validate_scene
 from .next.media.images import platform_reference
 from .next.platform.messages import ChatMessage, Notice, Sender, Segment
-from .plugin import CompactRequest, Content, Image, RecallRequest, Sent, Text
+from .plugin import Audio, CompactRequest, Content, Image, RecallRequest, Sent, Text
 from .next.plugins.host import PluginHost, platform_parts
 from .next.plugins.data import write_version
 from .next.plugins.manifest import parse_manifest
@@ -62,7 +62,8 @@ class _LocalHost(PluginHost):
         self._permit(self._speaking(plugin, scene), 'send')
         parts, omitted = platform_parts(scene, parts)
         captured = tuple(Text(self.redact(plugin, item.text)) if isinstance(item, Text) else
-                         Image(item.data, self.redact(plugin, item.description)) if isinstance(item, Image) else item
+                         replace(item, description=self.redact(plugin, item.description))
+                         if isinstance(item, (Audio, Image)) else item
                          for item in parts)
         self.deliveries.append(Delivery(plugin, scene, captured, reply_to))
         report = 'Captured locally; no platform message was sent'

@@ -26,7 +26,7 @@ from ..tools.external_tools import ExternalTool
 from ..platform.identity import MENTION_ALL
 from ..platform.messages import ChatMessage, Segment
 from ..media.images import image_url, platform_reference
-from ...plugin import (MARK, Content, GenerationRole, Image, Mention, Text,
+from ...plugin import (MARK, Audio, Content, GenerationRole, Image, Mention, Text,
                      CompactRequest, Invocation, Notice, Plugin, PluginContext, RecallBlock, RecallRequest, Sent)
 from .kv import PluginKV
 from .data import prepare_data
@@ -548,7 +548,7 @@ class PluginHost:
             raise RuntimeError("插件宿主尚未接入运行中的场景")
         parts, omitted = platform_parts(scene, parts)
         safe_parts = [Text(self.redact(plugin, part.text)) if isinstance(part, Text)
-                      else Image(part.data, self.redact(plugin, part.description)) if isinstance(part, Image)
+                      else replace(part, description=self.redact(plugin, part.description)) if isinstance(part, (Audio, Image))
                       else part for part in parts]
         sent = await self.runtime.chats[scene].expression.send_plugin_content(plugin, safe_parts, reply_to=reply_to)
         return sent if omitted is None else replace(sent, report=f"{sent.report}；{omitted}")

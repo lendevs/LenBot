@@ -634,7 +634,10 @@ class Feishu:
                     parts.append(f'<at user_id="{open_id}">{self.names.get(open_id, "")}</at>')
         return "".join(parts)
 
-    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None) -> SendResult:
+    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None,
+                           audio_bytes: bytes | None = None) -> SendResult:
+        if audio_bytes is not None or any(segment.type == 'audio' for segment in message.segments):
+            return SendResult('failed', None, 'Plugin audio is not supported on Feishu')
         target = chat_target(message.scene)
         if target is None:
             return SendResult("failed", None, f"Invalid Feishu scene: {message.scene!r}")

@@ -145,6 +145,8 @@ def _body(segments: list[Segment], audio: dict[int, str] | None = None,
         elif segment.type == "audio":
             audio_index += 1
             description = None if audio is None else audio.get(audio_index)
+            if description is None:
+                description = segment.data.get("summary")
             details = "" if description is None else "：" + description
             parts.append(f"[语音{audio_index}{details}]")
         else:

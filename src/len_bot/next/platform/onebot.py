@@ -54,7 +54,7 @@ def _is_heavy_action(action: str, params: dict) -> bool:
             for segment in segments:
                 if not isinstance(segment, dict):
                     continue
-                if segment.get("type") in {"image", "file"}:
+                if segment.get("type") in {"image", "file", "record"}:
                     return True
                 data = segment.get("data")
                 if isinstance(data, dict) and any(
@@ -558,14 +558,15 @@ class OneBot:
                                           submitted=False)
             self._verified_ws = websocket
 
-    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None) -> SendResult:
+    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None,
+                           audio_bytes: bytes | None = None) -> SendResult:
         platform, _, destination = message.scene.partition(":")
         kind, separator, target = destination.partition(":")
         if (platform != "onebot" or not separator or kind not in {"group", "private"} or not target.isdecimal()
                 or int(target) <= 0 or str(int(target)) != target):
             return SendResult("failed", None, f"Invalid OneBot scene: {message.scene!r}")
         unsupported = [segment.type for segment in message.segments
-                       if segment.type not in {"text", "mention", "reply", "image"}]
+                       if segment.type not in {"text", "mention", "reply", "image", "audio"}]
         if unsupported:
             return SendResult("failed", None, f"Unsupported OneBot message segments: {unsupported!r}")
         for segment in message.segments:
@@ -579,6 +580,13 @@ class OneBot:
             return SendResult("failed", None, "OneBot image segment requires nonempty image bytes")
         if not image_count and image_bytes is not None:
             return SendResult("failed", None, "OneBot image bytes require an image segment")
+        if any(segment.type == "audio" for segment in message.segments):
+            if len(message.segments) != 1 or message.reply_to is not None:
+                return SendResult("failed", None, "OneBot audio must be a standalone message without a reply")
+            if not isinstance(audio_bytes, bytes) or not audio_bytes:
+                return SendResult("failed", None, "OneBot audio segment requires nonempty audio bytes")
+        elif audio_bytes is not None:
+            return SendResult("failed", None, "OneBot audio bytes require an audio segment")
         action = "send_group_msg" if kind == "group" else "send_private_msg"
         websocket = self._ws
         if not self._running or websocket is None:
@@ -593,11 +601,13 @@ class OneBot:
             image_bytes = await asyncio.to_thread(sticker_bytes, image_bytes)
         wire_image = (None if image_bytes is None else
                       "base64://" + base64.b64encode(image_bytes).decode("ascii"))
-        # 图片段的 summary 是给模型看的内部说明，不发给平台；QQ 会把它当作消息预览文字。
+        wire_audio = (None if audio_bytes is None else
+                      "base64://" + base64.b64encode(audio_bytes).decode("ascii"))
+        # 图片和语音的 summary 只给模型看，不发给平台。
         wire_segments = [
             {"type": "at" if segment.type == "mention" else "record" if segment.type == "audio" else segment.type, "data": (
                 {"file": wire_image, **({"sub_type": segment.data["sub_type"]} if "sub_type" in segment.data else {})}
-                if segment.type == "image" else
+                if segment.type == "image" else {"file": wire_audio} if segment.type == "audio" else
                 {"qq": "all" if segment.data["user"] == "all" else segment.data["user"].split(":", 1)[1]}
                 if segment.type == "mention" else segment.data)}
             for segment in message.segments

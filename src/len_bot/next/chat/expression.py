@@ -117,7 +117,8 @@ def simulate(part: ChatMessage, simulated: bool) -> None:
 
 
 class MessageSender(Protocol):
-    def __call__(self, message: ChatMessage, *, image_bytes: bytes | None = None) -> Awaitable[SendResult]: ...
+    def __call__(self, message: ChatMessage, *, image_bytes: bytes | None = None,
+                 audio_bytes: bytes | None = None) -> Awaitable[SendResult]: ...
 
 
 type HoldExpression = Callable[[str | None], Awaitable[bool]]
@@ -451,11 +452,12 @@ class ChatExpression:
         Host commands use the same outlet with their own ``reply_prompt``; ``plugin`` is then the command.
         A command whose effect the mind learns from host state passes ``report_to_mind=False``.
         """
-        if reply_to is not None and self.store.find_message(self.config.scene, reply_to) is None:
-            raise ValueError(f"当前场景没有平台消息 {reply_to}")
         self.check_send_available()
         prepared = await prepare_parts(plugin, content, self.config.text_delivery.max_chars, reply_to)
-        parts = [self.simulated_message(part.segments, reply_to=reply_to if index == 0 else None)
+        quote = reply_to if prepared[0].audio_bytes is None else None
+        if quote is not None and self.store.find_message(self.config.scene, quote) is None:
+            raise ValueError(f"当前场景没有平台消息 {quote}")
+        parts = [self.simulated_message(part.segments, reply_to=quote if index == 0 else None)
                  for index, part in enumerate(prepared)]
         settings = self.config.text_delivery
         errors: list[str | None] = []
@@ -480,7 +482,11 @@ class ChatExpression:
                         log_sent(seq, part, None, index=index, parts=len(parts), plugin=plugin)
                         self.sent(seq, part, None, plugin=plugin)
                         continue
-                    result = await self.send_message(part, image_bytes=None if image is None else image.data)
+                    audio_bytes = prepared[index].audio_bytes
+                    if audio_bytes is not None:
+                        result = await self.send_message(part, audio_bytes=audio_bytes)
+                    else:
+                        result = await self.send_message(part, image_bytes=None if image is None else image.data)
                     part.send_status, part.platform_message_id = result.status, result.platform_message_id
                     errors[-1] = result.error
                     log_sent(seq, part, result.error, index=index, parts=len(parts), plugin=plugin)

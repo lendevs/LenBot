@@ -141,11 +141,21 @@ class Image:
 
 
 @dataclass(frozen=True)
+class Audio:
+    data: bytes = field(repr=False)
+    description: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.description, str) or not self.description.strip():
+            raise ValueError("插件语音须提供非空内容说明")
+
+
+@dataclass(frozen=True)
 class Mention:
     user: str
 
 
-Content = Text | Image | Mention
+Content = Text | Image | Audio | Mention
 GenerationRole = Literal["mind", "learner"]
 
 
@@ -334,6 +344,10 @@ class PluginContext:
     async def send_image(self, scene: str, data: bytes, description: str, *, reply_to: str | None = None) -> Sent:
         return await self.send_parts(scene, [Image(data, description)], reply_to=reply_to)
 
+    async def send_audio(self, scene: str, data: bytes, description: str, *, reply_to: str | None = None) -> Sent:
+        """Send a standalone voice message; OneBot does not attach a quote to the voice segment."""
+        return await self.send_parts(scene, [Audio(data, description)], reply_to=reply_to)
+
     async def emit_event(self, scene: str, text: str) -> None:
         if not text.strip():
             raise ValueError("场景事件文字不能为空")
@@ -475,6 +489,10 @@ class Invocation:
 
     async def reply_image(self, data: bytes, description: str) -> Sent:
         return await self.reply_parts([Image(data, description)])
+
+    async def reply_audio(self, data: bytes, description: str) -> Sent:
+        """Send a standalone voice message in this invocation's scene."""
+        return await self.reply_parts([Audio(data, description)])
 
     async def emit_event(self, text: str) -> None:
         await self.plugin.emit_event(self.scene, text)
