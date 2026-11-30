@@ -344,9 +344,9 @@ class PluginContext:
     async def send_image(self, scene: str, data: bytes, description: str, *, reply_to: str | None = None) -> Sent:
         return await self.send_parts(scene, [Image(data, description)], reply_to=reply_to)
 
-    async def send_audio(self, scene: str, data: bytes, description: str, *, reply_to: str | None = None) -> Sent:
-        """Send a standalone voice message; OneBot does not attach a quote to the voice segment."""
-        return await self.send_parts(scene, [Audio(data, description)], reply_to=reply_to)
+    async def send_audio(self, scene: str, data: bytes, description: str) -> Sent:
+        """Send a standalone voice message; voice messages carry no quote."""
+        return await self.send_parts(scene, [Audio(data, description)])
 
     async def emit_event(self, scene: str, text: str) -> None:
         if not text.strip():

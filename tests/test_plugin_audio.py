@@ -47,7 +47,8 @@ async def test_audio_is_a_standalone_part_and_description_is_rendered(wav_bytes)
     assert _body(prepared[1].segments, audio={}) == summary
     assert _body(prepared[1].segments, audio={1: 'transcription'}) == '[语音1：transcription]'
     audio_first = await prepare_parts('demo', [audio, Text('Bye')], 50, '1')
-    assert [[item.type for item in part.segments] for part in audio_first] == [['audio'], ['text']]
+    assert [[item.type for item in part.segments] for part in audio_first] == [['audio'], ['reply', 'text']]
+    assert audio_first[1].segments[0] == Segment('reply', {'id': '1'})
     assert codec.part_from(codec.part_value(audio)) == audio
     assert repr(wav_bytes) not in repr(audio)
 
@@ -90,7 +91,13 @@ class Voice(Plugin):
         if args == 'mixed':
             result = await ctx.reply_parts([Text('first'), Audio(data, label), Text('not sent')])
         elif args == 'outlet':
-            result = await self.ctx.send_audio(ctx.scene, data, label, reply_to='unused')
+            result = await self.ctx.send_audio(ctx.scene, data, label)
+        elif args == 'missing':
+            try:
+                await self.ctx.send_parts(ctx.scene, [Audio(data, label)], reply_to='missing')
+            except ValueError as error:
+                await ctx.set_kv('result', {'status': 'rejected', 'identifiers': [], 'error': str(error)})
+            return
         else:
             result = await ctx.reply_audio(data, label)
         await ctx.set_kv('result', {'status': result.status, 'identifiers': list(result.message_ids)})
@@ -208,6 +215,11 @@ async def test_voice_through_real_host_and_onebot_with_receipts(tmp_path, wav_by
                     audio_report = store.db.execute(
                         "SELECT content FROM plugin_events WHERE plugin='voice' AND content LIKE '%语音说明%'").fetchone()[0]
                     assert 'sample ' in audio_report and SECRET not in audio_report
+
+                    await peer.say('/voice missing')
+                    result = await asyncio.wait_for(plugins.receipts.get(), 10)
+                    assert result['status'] == 'rejected' and '没有平台消息 missing' in result['error']
+                    assert len(peer.sends) == 1
 
                     peer.reject_record = True
                     await peer.say('/voice mixed')

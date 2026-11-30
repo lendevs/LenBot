@@ -483,7 +483,7 @@ def unavailable_tools(self, scene: str) -> dict[str, str]:
 
 **发送语音（仅 OneBot）。** 调用 `await ctx.reply_audio(data, description)` 或 `await self.ctx.send_audio(scene, data, description)`，也可在 `reply_parts` / `send_parts` 里传 `Audio(data, description)`。需要 `send` 权限、在目标场景启用；只发送语音的插件应声明 `chat_platforms = ["onebot"]`，并用 `requires_lenbot` 要求首个提供 `Audio` 的宿主版本。接口号仍为 `1`。
 
-`data` 是非空字节（不是本地路径），最多 10,000,000 字节，支持 WAV、OGG、MP3、SILK、AMR。宿主校验格式头，转码由 OneBot 协议端负责。`description` 为非空说明，宿主脱敏后将其记入聊天上下文，不随音频发送给平台。每段语音都单独发送，不附引用，也不与文字、图片、提及混发。文字先成功、随后语音失败时，返回 `Sent` 的 `status` 为 `partial`；不支持的平台会报告失败。
+`data` 是非空字节（不是本地路径），最多 10,000,000 字节，支持 WAV、OGG、MP3、SILK、AMR。宿主校验格式头，转码由 OneBot 协议端负责。`description` 为非空说明，宿主脱敏后将其记入聊天上下文，不随音频发送给平台。每段语音都单独发送，不附引用，也不与文字、图片、提及混发；`reply_to` 的引用加在第一条非语音消息上。文字先成功、随后语音失败时，返回 `Sent` 的 `status` 为 `partial`；不支持的平台会报告失败。
 
 `PluginContext` 用于 `self.ctx`、start／stop 和后台入口。发送消息、读取消息、记忆和事件相关的方法需要明确传入启用的场景，例如 `await self.ctx.send(scene, text)`。
 

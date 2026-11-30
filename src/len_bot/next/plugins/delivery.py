@@ -30,11 +30,14 @@ async def prepare_parts(plugin: str, content: Sequence[Content], max_chars: int,
     image = None
     description = None
     length = 0
+    quote = reply_to
 
     def flush():
-        nonlocal segments, image, description, length
+        # Voice parts carry no quote, so the quote goes on the first text or image part.
+        nonlocal segments, image, description, length, quote
         if segments:
-            prefix = [Segment("reply", {"id": reply_to})] if not result and reply_to is not None else []
+            prefix = [] if quote is None else [Segment("reply", {"id": quote})]
+            quote = None
             result.append(Part(prefix + segments, image, description))
             segments, image, description, length = [], None, None, 0
 

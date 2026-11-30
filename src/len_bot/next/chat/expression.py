@@ -452,13 +452,12 @@ class ChatExpression:
         Host commands use the same outlet with their own ``reply_prompt``; ``plugin`` is then the command.
         A command whose effect the mind learns from host state passes ``report_to_mind=False``.
         """
+        if reply_to is not None and self.store.find_message(self.config.scene, reply_to) is None:
+            raise ValueError(f"当前场景没有平台消息 {reply_to}")
         self.check_send_available()
         prepared = await prepare_parts(plugin, content, self.config.text_delivery.max_chars, reply_to)
-        quote = reply_to if prepared[0].audio_bytes is None else None
-        if quote is not None and self.store.find_message(self.config.scene, quote) is None:
-            raise ValueError(f"当前场景没有平台消息 {quote}")
-        parts = [self.simulated_message(part.segments, reply_to=quote if index == 0 else None)
-                 for index, part in enumerate(prepared)]
+        parts = [self.simulated_message(part.segments, reply_to=reply_to if part.segments[0].type == "reply" else None)
+                 for part in prepared]
         settings = self.config.text_delivery
         errors: list[str | None] = []
         interruption: str | None = None
