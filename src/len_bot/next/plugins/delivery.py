@@ -1,4 +1,4 @@
-"""Prepare ordered plugin text, mentions and original images before any send is attempted."""
+"""Validate and split ordered plugin content before any send is attempted."""
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -7,9 +7,10 @@ from typing import assert_never
 
 import regex
 
+from ...audio_assets import inspect_audio
 from ...image_assets import OriginalImage, inspect_image
 from ..platform.messages import Segment
-from ...plugin import Content, Image, Mention, Text
+from ...plugin import Audio, Content, Image, Mention, Text
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,7 @@ class Part:
     segments: list[Segment]
     image: OriginalImage | None
     description: str | None
+    audio_bytes: bytes | None = None
 
 
 async def prepare_parts(plugin: str, content: Sequence[Content], max_chars: int,
@@ -28,11 +30,14 @@ async def prepare_parts(plugin: str, content: Sequence[Content], max_chars: int,
     image = None
     description = None
     length = 0
+    quote = reply_to
 
     def flush():
-        nonlocal segments, image, description, length
+        # Voice parts carry no quote, so the quote goes on the first text or image part.
+        nonlocal segments, image, description, length, quote
         if segments:
-            prefix = [Segment("reply", {"id": reply_to})] if not result and reply_to is not None else []
+            prefix = [] if quote is None else [Segment("reply", {"id": quote})]
+            quote = None
             result.append(Part(prefix + segments, image, description))
             segments, image, description, length = [], None, None, 0
 
@@ -62,6 +67,11 @@ async def prepare_parts(plugin: str, content: Sequence[Content], max_chars: int,
             image = OriginalImage(item.data, *metadata)
             description = f"插件 {plugin} 提供的图片说明：{item.description}"
             segments.append(Segment("image", {"summary": description}))
+        elif isinstance(item, Audio):
+            await asyncio.to_thread(inspect_audio, item.data)
+            flush()
+            summary = f"插件 {plugin} 提供的语音说明：{item.description}"
+            result.append(Part([Segment("audio", {"summary": summary})], None, None, item.data))
         else:
             assert_never(item)
     flush()

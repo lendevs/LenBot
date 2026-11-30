@@ -193,7 +193,10 @@ class NetworkRuntime:
         )
 
     # Scene outlets, plugin sends and notices all go through these.
-    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None) -> SendResult:
+    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None,
+                           audio_bytes: bytes | None = None) -> SendResult:
+        if audio_bytes is not None:
+            return await self.platform.send_message(message, image_bytes=image_bytes, audio_bytes=audio_bytes)
         return await self.platform.send_message(message, image_bytes=image_bytes)
 
     async def upload_file(self, scene: str, file: str, name: str) -> UploadResult:

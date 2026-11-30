@@ -52,7 +52,8 @@ class PlatformAdapter(Protocol):
     async def identify(self) -> str:
         """The bot's own account as ``<platform>:<id>``, as the platform confirms it."""
 
-    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None) -> SendResult: ...
+    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None,
+                           audio_bytes: bytes | None = None) -> SendResult: ...
 
     async def upload_file(self, scene: str, file: str, name: str) -> UploadResult: ...
 
@@ -242,10 +243,13 @@ class PlatformGroup:
     async def identify(self) -> str:
         return await self._single('identify').identify()
 
-    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None) -> SendResult:
+    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None,
+                           audio_bytes: bytes | None = None) -> SendResult:
         adapter = self.member(message.scene)
         if adapter is None:
             return SendResult('failed', None, f'no adapter for the platform of {message.scene!r}')
+        if audio_bytes is not None:
+            return await adapter.send_message(message, image_bytes=image_bytes, audio_bytes=audio_bytes)
         return await adapter.send_message(message, image_bytes=image_bytes)
 
     async def upload_file(self, scene: str, file: str, name: str) -> UploadResult:

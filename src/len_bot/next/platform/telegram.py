@@ -496,7 +496,10 @@ class Telegram:
             return {"chat_id": chat, "reply_parameters": {"message_id": int(reply), "allow_sending_without_reply": True}}
         return {"chat_id": chat, **({} if thread is None else {"message_thread_id": thread})}
 
-    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None) -> SendResult:
+    async def send_message(self, message: ChatMessage, *, image_bytes: bytes | None = None,
+                           audio_bytes: bytes | None = None) -> SendResult:
+        if audio_bytes is not None or any(segment.type == 'audio' for segment in message.segments):
+            return SendResult('failed', None, 'Plugin audio is not supported on Telegram')
         chat = chat_id(message.scene)
         if chat is None:
             return SendResult("failed", None, f"Invalid Telegram scene: {message.scene!r}")

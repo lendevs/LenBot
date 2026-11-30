@@ -315,7 +315,7 @@ Override synchronous `unavailable_tools(self, scene: str) -> dict[str, str]` to 
 | Capability | Usage |
 |---|---|
 | Reply | `await ctx.reply(text)`, `reply_image(data, description)`, `reply_parts(parts)` |
-| Message parts | `Text(text)`, `Image(bytes, description)`, `Mention("onebot:70001")` |
+| Message parts | `Text(text)`, `Image(bytes, description)`, `Audio(bytes, description)`, `Mention("onebot:70001")` |
 | KV store | `await ctx.get_kv(key, default=None)`, `set_kv(key, value)`, `delete_kv(key)` (plugin-scoped; include `scene` in keys for per-scene records) |
 | Recent history | `ctx.recent_messages(limit=20)` (current scene, up to 100) |
 | Time-window history | `ctx.messages_between(after, before, offset=0, limit=200)` (`after <= time < before`, chronological, up to 500 per page) |
@@ -326,6 +326,10 @@ Override synchronous `unavailable_tools(self, scene: str) -> dict[str, str]` to 
 | Verified public image | `await ctx.fetch_image(url, timeout_seconds=15)` |
 | Wait for the next message | `await ctx.wait_message(timeout_seconds=60, sender="same")`; see [Multi-turn conversations](#multi-turn-conversations) |
 | Message words | `message_text(message, names=None)`; see [Messages](#messages) |
+
+**Sending voice messages (OneBot only).** Call `await ctx.reply_audio(data, description)` or `await self.ctx.send_audio(scene, data, description)`, or pass `Audio(data, description)` to `reply_parts` / `send_parts`. You need the `send` permission and the plugin must be enabled in the target scene. Voice-only plugins should declare `chat_platforms = ["onebot"]` and set `requires_lenbot` to require the first host release that provides `Audio`. The interface remains `1`.
+
+`data` is nonempty bytes, not a filesystem path, at most 10,000,000 bytes. The host recognizes WAV, OGG, MP3, SILK and AMR headers; the OneBot endpoint handles transcoding. The nonempty `description` is redacted for chat context and is not sent to the platform. Each voice part is sent separately, without a quote, text, image or mention in the same message; the `reply_to` quote goes on the first non-voice message. If text succeeds but a following voice send fails, `Sent.status` is `partial`. Unsupported platforms report failure.
 
 `self.ctx` (`PluginContext`) is used in `start()`, `stop()`, and `@background`, where scene-bound methods take an explicit `scene` argument. `self.ctx.scenes` lists the scenes that enable the plugin. Switching a scene to plugins mode (chat off) only stops waking the chat model; commands, rules, notices, schedules and sending keep working there. `Sent.status` is one of `sent`, `failed`, `unconfirmed`, `simulated`, or `partial`.
 

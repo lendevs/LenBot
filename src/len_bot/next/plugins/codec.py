@@ -3,7 +3,8 @@
 import base64
 from dataclasses import asdict
 
-from ...plugin import Content, Image, Mention, RecallBlock, RecallRequest, Sent, Text
+from ...audio_assets import MAX_AUDIO_BYTES
+from ...plugin import Audio, Content, Image, Mention, RecallBlock, RecallRequest, Sent, Text
 from ..platform.messages import ChatMessage, Notice, Segment, Sender
 
 # Exceptions keep their type across the process boundary; anything else arrives as RuntimeError.
@@ -75,6 +76,10 @@ def part_value(part: Content) -> dict:
         return {"mention": part.user}
     if isinstance(part, Image):
         return {"image": base64.b64encode(part.data).decode(), "description": part.description}
+    if isinstance(part, Audio):
+        if not isinstance(part.data, bytes) or not 0 < len(part.data) <= MAX_AUDIO_BYTES:
+            raise ValueError(f"插件语音须提供非空且不超过 {MAX_AUDIO_BYTES} 字节的数据")
+        return {"audio": base64.b64encode(part.data).decode("ascii"), "description": part.description}
     raise TypeError(f"不支持的消息片段 {type(part).__name__}")
 
 
@@ -83,4 +88,12 @@ def part_from(value: dict) -> Content:
         return Text(value["text"])
     if "mention" in value:
         return Mention(value["mention"])
+    if "audio" in value:
+        encoded = value["audio"]
+        if not isinstance(encoded, str) or len(encoded) > ((MAX_AUDIO_BYTES + 2) // 3) * 4:
+            raise ValueError(f"插件语音不得超过 {MAX_AUDIO_BYTES} 字节")
+        data = base64.b64decode(encoded, validate=True)
+        if len(data) > MAX_AUDIO_BYTES:
+            raise ValueError(f"插件语音不得超过 {MAX_AUDIO_BYTES} 字节")
+        return Audio(data, value["description"])
     return Image(base64.b64decode(value["image"]), value["description"])
