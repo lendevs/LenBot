@@ -2222,7 +2222,7 @@ export default {
     chatPlatforms: { onebot: 'QQ', telegram: 'Telegram', feishu: 'Feishu' },
     permissions: {
       title: 'Permissions',
-      undeclared: 'No permissions declared; it can use every host capability',
+      undeclared: 'No permissions declared. Keeps existing capabilities without message recall.',
       undeclaredShort: 'Permissions not declared',
       none: 'Needs no extra permissions; it cannot send messages, read chat history or call models',
       needs: 'Needs: {list}',
@@ -2237,6 +2237,7 @@ export default {
         schedule: 'Register scheduled jobs',
         configure: "Change this plugin's settings",
         quiet: 'Keep the bot quiet for a while in enabled groups',
+        moderate: 'Recall received messages in the current OneBot group',
       },
     },
     isolation: {

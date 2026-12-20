@@ -2164,7 +2164,7 @@ export default {
     chatPlatforms: { onebot: 'QQ', telegram: 'Telegram', feishu: '飞书' },
     permissions: {
       title: '权限',
-      undeclared: '未声明权限，可使用全部宿主能力',
+      undeclared: '未声明权限，保留原有能力，不能撤回消息',
       undeclaredShort: '未声明权限',
       none: '无额外权限，不能发送消息、读取聊天记录或调用模型',
       needs: '需要：{list}',
@@ -2179,6 +2179,7 @@ export default {
         schedule: '登记定点任务',
         configure: '修改本插件的配置',
         quiet: '让 Bot 在启用的群内暂时安静',
+        moderate: '撤回当前 OneBot 群内已收到的消息',
       },
     },
     isolation: {

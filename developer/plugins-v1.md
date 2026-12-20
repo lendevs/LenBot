@@ -51,8 +51,9 @@ permissions = ["send", "history"]
 | `network` | `fetch_image` 从公网获取图片 |
 | `schedule` | `ctx.cron` 登记定点任务 |
 | `configure` | `ctx.update_config` 修改本插件的配置 |
+| `moderate` | `ctx.recall_message` 撤回当前 OneBot 群内已收到的消息，必须显式声明 |
 
-插件自己的 KV、数据目录、日志、命令、消息规则、工具和通知不需要权限。名称重复或未知时清单无效。没有这个字段的旧插件保留全部能力，面板显示为**未声明权限**。新插件和官方插件应明确声明实际调用的宿主能力；模板也按此编写。权限只约束宿主提供的能力，同进程插件仍然可以直接使用 Python，需要隔离时配合下面的 `isolation`。
+插件自己的 KV、数据目录、日志、命令、消息规则、工具和通知不需要权限。名称重复或未知时清单无效。没有这个字段的旧插件保留原有能力，不授予 `moderate`，面板显示为**未声明权限**。新插件和官方插件应明确声明实际调用的宿主能力；模板也按此编写。权限只约束宿主提供的能力，同进程插件仍然可以直接使用 Python，需要隔离时配合下面的 `isolation`。
 
 ### 进程隔离
 
@@ -146,7 +147,7 @@ permissions = ["send", "history"]
 ## 入口
 
 ```python
-from len_bot.plugin import Plugin, Invocation, command, fullmatch, regex, tool, background, on_notice
+from len_bot.plugin import Plugin, Invocation, command, fullmatch, regex, tool, background, on_message, on_notice
 ```
 
 | 装饰器 | async 方法参数 | 行为 |
@@ -155,6 +156,7 @@ from len_bot.plugin import Plugin, Invocation, command, fullmatch, regex, tool, 
 | `@fullmatch("今日直播", "说明")` | `self, ctx: Invocation` | 去掉首尾空白后，全文与文本相同 |
 | `@regex(r"查 (?P<name>.+)", "说明", priority=0)` | `self, ctx: Invocation, match` | 使用 Python 正则的 fullmatch，命名组从 match 中读取 |
 | `@on_notice("group_increase")` | `self, ctx: Invocation, notice` | 通知类型，也支持 type.sub_type，见[通知](#通知) |
+| `@on_message("检查图片")` | `self, ctx: Invocation` | 同进程插件按条件接管 OneBot 群内含图片的消息 |
 | `@tool("plugin_read", "完整说明", summary="发现简介", needs_source=False)` | `self, ctx: Invocation, ...` | 根据参数类型生成 schema，返回文本或 JSON 值 |
 | `@background(every="5m")` | `self, ctx: PluginContext` | 本次执行完成后再等待一个周期，最短 10 秒。它按间隔执行，与定点的 cron 不同 |
 | `@recall()` | `self, request: RecallRequest` | 群设置 `memory_plugin` 指向本插件时，每轮在第一次模型请求前调用一次，返回 `RecallBlock` 列表，见[自动召回](#自动召回) |
@@ -168,6 +170,14 @@ from len_bot.plugin import Plugin, Invocation, command, fullmatch, regex, tool, 
 部署方可以只关掉插件的某几条规则，插件其余功能继续可用：在 `plugins.disabled_rules` 里按插件名列出，命令写 `/群日报`，全文写原文，正则写模式字符串，例如 `"disabled_rules": {"group_digest": ["/群日报"]}`。被关掉的文本当普通聊天处理。写了插件没有的规则时，日志里有一条警告。
 
 处理结果会作为背景记录到之后的对话上下文中，等下一次唤醒时供模型参考。发送消息需要调用 `await ctx.reply("文字")`，处理器的返回值只作记录。聊天模型选择调用某个 tool，属于一轮聊天的一部分；插件的 tool 内部如果调用模型，要在插件说明中写清楚。
+
+### 群图片与消息撤回
+
+仅限 `isolation = "inline"`。每个插件最多登记一个 `@on_message("说明")`，并实现同步的 `message_probe(self, ctx: PluginContext, message: ChatMessage) -> bool`。宿主先处理 `wait_message`，再把已启用且开启的 OneBot 群内含图片的入站消息副本交给探测方法。探测发生在入库前，只做快速判断。首个返回 `True` 的插件接管整条消息，不唤醒模型。返回 `False`、抛错或返回非布尔值均不接管。下载图片放在异步处理器中，`ctx.fetch_media` 需要 `history`。
+
+清单显式声明 `permissions = ["moderate"]`，并用 `requires_lenbot` 要求首个支持该能力的版本。处理器中 `await ctx.recall_message()` 默认撤回触发消息，也可向 `Invocation.recall_message(message_id: str | None = None)` 传本群的 `platform_message_id`，格式为非零有符号 32 位整数的规范十进制字符串。仅在 `delivery = "live"` 下允许撤回当前 Bot 在本群已入库、非自身发送且尚未撤回的消息。Bot 仍须具备群内撤回权限。
+
+只有 OneBot 的 `delete_msg` 回执为 `status == "ok"` 且 `retcode` 是整数 `0` 才返回 `None`。权限或范围不符抛出 `PermissionError`，ID 无效或已撤回抛出 `ValueError`，未确认抛出 `RuntimeError`。宿主不自动重试，撤回标记仍由平台通知更新。`PluginTest.message("", parts=[...], message_id="-42")` 可指定测试 ID，模拟模式下不会执行撤回。
 
 ### 自动召回
 

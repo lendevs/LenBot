@@ -260,13 +260,13 @@ class PluginTest:
             raise RuntimeError(record.errors[-1]['error'])
 
     async def message(self, text: str, *, scene: str = 'onebot:group:80001', sender: str = 'onebot:70001',
-                      parts: Sequence[Segment] = ()) -> bool:
+                      parts: Sequence[Segment] = (), message_id: str | None = None) -> bool:
         """Return whether a real handler consumed this text and its optional message parts.
 
         Returns once the handlers this message started or resumed have finished or are waiting in
         ``wait_message``; the next ``message`` call answers such a wait.
         """
-        message = self.add_message(text, scene=scene, sender=sender, parts=parts)
+        message = self.add_message(text, scene=scene, sender=sender, parts=parts, message_id=message_id)
         matched = self.host.match_message(message, ())
         if matched is None:
             return False
