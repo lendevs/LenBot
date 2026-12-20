@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { LogOut, Monitor, Moon, RotateCw, Sun } from '@lucide/vue'
+import { LogOut, Monitor, Moon, RefreshCw, RotateCw, Sun } from '@lucide/vue'
 import { setThemeMode, themeMode, type ThemeMode } from '../../composables/useThemeMode'
 import { currentLocale, localeOptions, setLocale, type Locale } from '../../i18n'
 import Avatar from '../../ui/Avatar.vue'
@@ -28,9 +28,10 @@ const themes = computed<SegmentOption<ThemeMode>[]>(() => [
 const item =
   'flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-ink-2 transition-colors hover:bg-hover hover:text-ink focus-visible:focus-ring disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-10'
 
-function choose(event: 'restart' | 'logout') {
+function choose(event: 'refresh' | 'restart' | 'logout') {
   open.value = false
-  if (event === 'restart') emit('restart')
+  if (event === 'refresh') window.location.reload()
+  else if (event === 'restart') emit('restart')
   else emit('logout')
 }
 </script>
@@ -72,6 +73,10 @@ function choose(event: 'restart' | 'logout') {
         />
       </div>
       <div class="-mx-1 flex flex-col gap-0.5 border-t border-line pt-2">
+        <button type="button" :class="item" :disabled="leaving" @click="choose('refresh')">
+          <RefreshCw :size="15" class="shrink-0 text-muted" aria-hidden="true" />
+          {{ t('shell.account.refreshPanel') }}
+        </button>
         <button
           v-if="restartable"
           type="button"
