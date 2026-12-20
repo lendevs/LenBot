@@ -145,7 +145,7 @@ useResizeObserver(() => frame.value?.closest('main') ?? null, fit)
 watch(frame, () => nextTick(fit), { immediate: true })
 onMounted(() => nextTick(fit))
 
-watch(filter, () => nextTick(() => list.value?.scrollToEnd()))
+watch([list, filter], ([current]) => current?.scrollToEnd(), { flush: 'post' })
 </script>
 
 <template>

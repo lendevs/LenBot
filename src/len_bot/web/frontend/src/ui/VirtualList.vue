@@ -49,6 +49,8 @@ let pinTimer: ReturnType<typeof setTimeout> | undefined
 let anchorFrame: number | undefined
 let pinning = false
 let followResize = false
+// Images can settle long after the initial pin frames. Yield to user interaction.
+let opening = props.followEnd
 let adjusting = false
 let lastScrollTop = 0
 let lastTouchY: number | null = null
@@ -65,9 +67,14 @@ function cancelPin() {
   pinning = false
 }
 
-function detachFollow() {
-  cancelPin()
+function stopResizeFollow() {
+  opening = false
   followResize = false
+  cancelPin()
+}
+
+function detachFollow() {
+  stopResizeFollow()
   atEnd.value = false
 }
 
@@ -181,8 +188,7 @@ watch(
       const top = element.scrollTop
       const before = total.value
 
-      followResize = false
-      cancelPin()
+      stopResizeFollow()
       adjusting = true
       if (anchorFrame !== undefined) cancelAnimationFrame(anchorFrame)
       nextTick(() => {
@@ -218,10 +224,15 @@ watch(
   },
   { flush: 'pre' },
 )
+
+function shouldFollowResize() {
+  return props.followEnd && atEnd.value && !adjusting && (opening || followResize)
+}
+
 watch(total, (nextTotal, prevTotal) => {
   if (adjusting || nextTotal === prevTotal) return
-  if (props.followEnd && atEnd.value && followResize) {
-    nextTick(() => atEnd.value && !adjusting && followResize && scrollToEnd())
+  if (shouldFollowResize()) {
+    nextTick(() => shouldFollowResize() && scrollToEnd())
     return
   }
   const element = scroller.value
@@ -251,6 +262,8 @@ defineExpose({
   <div
     ref="scroller"
     class="relative min-h-0 overflow-y-auto overscroll-contain scrollbar-thin"
+    @pointerdown.capture="opening && stopResizeFollow()"
+    @keydown.capture="opening && stopResizeFollow()"
     @scroll.passive="onScroll"
     @wheel.passive="onWheel"
     @touchstart.passive="onTouchStart"

@@ -110,6 +110,7 @@ export function useTimeline(
     // Kept current by events while open; reopening starts again at the newest page.
     staleTime: Infinity,
     gcTime: 0,
+    refetchOnMount: 'always',
   })
 
   const unreadCount = ref(0)
