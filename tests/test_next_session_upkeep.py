@@ -19,6 +19,7 @@ from len_bot.next.memory.service import open_memory
 from len_bot.next.models.client import ChatModel, ModelReply
 from len_bot.next.persona.profile import load_persona
 from len_bot.next.platform.messages import render_message
+from len_bot.next.runtime.loop_monitor import MONITOR
 from len_bot.next.storage.store import Store
 
 from test_next_native_models import peer_server
@@ -163,6 +164,48 @@ async def test_an_unreadable_reply_is_asked_once_more(tmp_path):
         assert '没法解析' in bodies()[1]['messages'][-1]['content']
         assert memory.jobs.latest(SCENE)['status'] == 'complete'
         assert LearningStore(store).latest(SCENE)['status'] == 'complete'
+
+
+@pytest.mark.asyncio
+async def test_resume_before_heartbeat_keeps_upkeep_pending_without_a_batch(tmp_path, monkeypatch):
+    async with _upkeep(tmp_path, [_text({})]) as (upkeep, store, memory, forks, bodies):
+        _group_messages(store)
+        upkeep.request(SCENE, 'memory')
+        wall, clock = 1000.0, 100.0
+        monkeypatch.setattr(MONITOR, 'wall', lambda: wall)
+        monkeypatch.setattr(MONITOR, 'clock', lambda: clock)
+        monitor = asyncio.create_task(MONITOR.run())
+        try:
+            await asyncio.sleep(0)
+            wall += 120  # Sleep on a system whose monotonic clock did not advance.
+            assert not await upkeep._step(SCENE)
+            assert not forks and not bodies() and memory.jobs.latest(SCENE) is None
+            clock += 4
+            assert await upkeep._step(SCENE)
+            assert memory.jobs.latest(SCENE)['status'] == 'complete'
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_second_failed_pass_waits_longer_but_manual_retry_still_runs(tmp_path):
+    busy = (503, 'application/json', b'{}')
+    async with _upkeep(tmp_path, [busy, busy, busy, _text({})]) as (upkeep, store, memory, forks, bodies):
+        now = 1790000000.0
+        store.now = lambda: now
+        _group_messages(store)
+        upkeep.request(SCENE, 'memory')
+        assert await upkeep._step(SCENE)
+        now += 60
+        assert await upkeep._step(SCENE)
+        now += 60
+        assert not await upkeep._step(SCENE)
+        now += 60
+        assert await upkeep._step(SCENE)
+        upkeep.retry(SCENE, 'memory')
+        assert await upkeep._step(SCENE)
+        assert memory.jobs.latest(SCENE)['status'] == 'complete'
 
 
 @pytest.mark.asyncio

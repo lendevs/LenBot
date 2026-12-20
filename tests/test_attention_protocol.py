@@ -10,10 +10,10 @@ from pydantic import ValidationError
 from len_bot.next.chat.attention import SceneRunner
 from len_bot.next.chat.declarations import AttentionArguments
 from len_bot.next.chat.session import Chat
-from len_bot.next.configuration.chat import AttentionDeclarations, TurnDisposition
+from len_bot.next.configuration.chat import AttentionDeclarations, Proactive, TurnDisposition
 from len_bot.next.models.client import ChatModel, ToolCall
 from len_bot.next.storage.store import Store
-from test_native_tool_calls import SCENE, _instance, _unused_wait
+from test_native_tool_calls import SCENE, _instance, _receive, _unused_wait
 from test_next_native_models import peer_server
 
 START = 1790000000.0
@@ -309,6 +309,30 @@ def test_exploration_off_keeps_rule_wakes(tmp_path):
         assert live.state.pending is None
         live.receive(message(70002, 2, '你们觉得怎么办？'))
         assert (live.state.pending.channel, live.state.pending.explored) == ('ambient', False)
+
+
+@pytest.mark.asyncio
+async def test_direct_message_interrupts_recovery_without_claiming_proactive_turn(tmp_path, monkeypatch):
+    config, persona = config_for(tmp_path)
+    config.proactive = Proactive(idle_seconds=600)
+    now, turns = START, []
+    with Store(config.database, now=lambda: now) as store:
+        async with ChatModel(config.model_settings('mind')) as model:
+            live = SceneRunner(Chat(config, persona, store, model, now=lambda: now), lambda event: None)
+            _receive(store, 70001, 1)
+            now += 601
+            assert live.proactive_times()[0] == now
+            monkeypatch.setattr(model, 'recovery_delay', lambda: 10)
+
+            async def turn(channel, **kwargs):
+                turns.append(channel)
+                live.state.pending = None
+                live.close_input()
+
+            live._turn = turn
+            asyncio.get_running_loop().call_soon(live.receive, message(70002, 2, '在吗', direct=True))
+            await asyncio.wait_for(live.run(), 1)
+            assert turns == ['direct']
 
 
 @pytest.mark.asyncio

@@ -1554,6 +1554,9 @@ class SceneRunner:
         held = speech_quota(self.store, self.config).until(direct=False)
         if wake_at is not None and held is not None:
             wake_at = max(wake_at, held)
+        if wake_at is not None and wake_at <= now:
+            # Use the ordinary interruptible wait and recheck the active hours before claiming a wake.
+            wake_at = now + self.chat.mind.recovery_delay()
         return wake_at, observe_until
 
     async def proactive_turn(self) -> None:

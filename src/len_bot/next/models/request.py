@@ -108,6 +108,9 @@ async def request_model(config: SharedConfig, store: Store, model: ChatModel,
               else getattr(binding, "quick_reasoning_effort", None) if quick else None)
     if effort is not None:
         effective = effective.with_effort(effort)
+    # Only the original binding distinguishes the default from an explicit 60-second limit.
+    if role == "upkeep" and effective.timeout_seconds == 60 and "timeout_seconds" not in binding.model_fields_set:
+        effective = effective.model_copy(update={"timeout_seconds": 90.0})
     settings = {**effective.model_dump(exclude={"api_key"}), "max_output_tokens": tokens}
     admission = slots.slot(direct=direct, background=role == 'upkeep' and not direct,
                            scene=scene) if slots is not None else nullcontext()

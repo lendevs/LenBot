@@ -33,6 +33,7 @@ THRESHOLD_SECONDS = 0.5
 HISTORY = 20
 # A probe this late while the watchdog thread was also not running is a process pause, not a stall.
 PAUSE_SECONDS = 30.0
+RESUME_GRACE_SECONDS = 3.0
 STACK_FRAMES = 30
 
 
@@ -71,6 +72,19 @@ class LoopMonitor:
         # Longest gap between two watchdog wake-ups since the probe last woke, and its last wake-up.
         self._watch_gap = 0.0
         self._watch_woke = 0.0
+        self._last_wall = 0.0
+        self._resume_until = 0.0
+
+    def resume_delay(self) -> float:
+        """Allow networking to settle after a long pause, even if a caller wakes before the probe."""
+        if not self.running:
+            return 0.0
+        # Wall time advances during sleep on systems where the monotonic clock stops.
+        wall, now = self.wall(), self.clock()
+        if wall - self._last_wall >= PAUSE_SECONDS:
+            self._resume_until = now + RESUME_GRACE_SECONDS
+        self._last_wall = wall
+        return max(0.0, self._resume_until - now)
 
     def _watch(self, loop: asyncio.AbstractEventLoop, thread_id: int, stop: threading.Event) -> None:
         while not stop.wait(min(self.interval, self.threshold) / 2):
@@ -115,6 +129,7 @@ class LoopMonitor:
         watchdog = threading.Thread(target=self._watch, args=(loop, threading.get_ident(), stop),
                                     name='lenbot-loop-watchdog', daemon=True)
         self.running, self.started_at = True, self.wall()
+        self._last_wall, self._resume_until = self.started_at, 0.0
         watchdog.start()
         try:
             while True:
@@ -122,6 +137,7 @@ class LoopMonitor:
                 with self._lock:
                     self._beat = expected
                 await asyncio.sleep(self.interval)
+                self.resume_delay()
                 lag = self.clock() - expected
                 with self._lock:
                     capture, self._capture = self._capture, None

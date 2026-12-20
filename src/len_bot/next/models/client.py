@@ -8,9 +8,13 @@ import json
 import logging
 import math
 import re
-from collections.abc import Callable
+import socket
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any, Literal
+from ..runtime.loop_monitor import MONITOR
 from .providers import ChatAPI, http_client, valid_url
 
 import httpx
@@ -310,6 +314,71 @@ def parse_chat_completion(body: object) -> ModelReply:
     )
 
 
+def _dns_failure(error: httpx.TransportError) -> bool:
+    if not isinstance(error, httpx.ConnectError):
+        return False
+    cause: BaseException | None = error
+    for _ in range(6):
+        if cause is None:
+            break
+        if isinstance(cause, socket.gaierror) or 'getaddrinfo failed' in str(cause).lower():
+            return True
+        cause = cause.__cause__
+    return False
+
+
+@dataclass
+class _DNSBackoff:
+    """Shared by scenes on one client, including its proxy. Only real requests update it."""
+    MAX_WAIT = 5.0
+    WINDOW = 150.0
+
+    retry_at: float = 0.0
+    expires: float = 0.0
+    seconds: float = 0.0
+    checking: asyncio.Event | None = None
+
+    def failed(self) -> float:
+        now = monotonic()
+        if now >= self.retry_at:  # Concurrent failures count once.
+            if now >= self.expires:
+                self.expires = now + self.WINDOW
+                self.seconds = 3
+            else:
+                self.seconds = min(self.seconds * 2, 20)
+            self.retry_at = min(now + self.seconds, self.expires)
+        return self.retry_at - now
+
+    def delay(self) -> float:
+        return max(MONITOR.resume_delay(), self.retry_at - monotonic())
+
+    @asynccontextmanager
+    async def attempt(self, bound: ModelSettings) -> AsyncIterator[None]:
+        wait = self.delay()
+        if 0 < wait <= self.MAX_WAIT:
+            await asyncio.sleep(wait)
+        # Let one real request try first. A slow model response must not serialize other scenes.
+        if self.checking is not None and wait < self.MAX_WAIT:
+            try:
+                async with asyncio.timeout(self.MAX_WAIT - wait):
+                    await self.checking.wait()
+            except TimeoutError:
+                pass
+        remaining = self.retry_at - monotonic()
+        if remaining > 0:
+            cause = httpx.ConnectError(f"域名解析失败，约 {math.ceil(remaining)} 秒后重试")
+            raise ModelConnectionError(bound.base_url, cause, bound.api_key)
+        if self.expires <= monotonic() or self.checking is not None:
+            yield
+            return
+        self.checking = asyncio.Event()
+        try:
+            yield
+        finally:
+            self.checking.set()
+            self.checking = None
+
+
 class ChatModel:
     def __init__(self, settings: ModelSettings):
         self.settings = settings
@@ -318,12 +387,17 @@ class ChatModel:
 
         self._retired: set[httpx.AsyncClient] = set()
         self._active: dict[httpx.AsyncClient, int] = {}
+        self._dns = _DNSBackoff()
+
+    def recovery_delay(self) -> float:
+        return self._dns.delay()
 
     async def rebind(self, settings: ModelSettings) -> None:
         """Send later requests with ``settings``; requests already on the old connection finish on it."""
         if settings == self.settings:
             return
         previous = self._client
+        self._dns = _DNSBackoff()
         self.settings = settings
         self._client = http_client(base_url=settings.base_url, api_key=settings.api_key, api=settings.api,
                                    timeout_seconds=settings.timeout_seconds, proxy=settings.proxy)
@@ -369,11 +443,15 @@ class ChatModel:
         settings = bound if settings is None else settings
         path, payload = build_request(settings, messages, tools, max_output_tokens=max_output_tokens,
                                       session_id=session_id, history_message_count=history_message_count)
-        for delay in (*settings.retry_delays_seconds, None):
+        dns = self._dns
+        delays = iter((*settings.retry_delays_seconds, None))
+        for attempt, delay in enumerate(delays):
             deadline = asyncio.timeout(settings.timeout_seconds)
             try:
-                async with deadline:
-                    response = await client.post(path, json=payload,
+                async with deadline, dns.attempt(bound):
+                    if attempt and on_retry is not None:
+                        on_retry()
+                    response = await client.post(path, json=payload, timeout=settings.timeout_seconds,
                                                  headers={} if session_id is None else {"Session-Id": session_id})
             except TimeoutError as error:
                 if deadline.expired():
@@ -381,15 +459,20 @@ class ChatModel:
                                        "请检查网络和代理，或调大超时") from error
                 raise
             except httpx.TransportError as error:
+                if _dns_failure(error):
+                    cooldown = dns.failed()
+                    # Skip resends inside the cooldown, preserving later configured retry times.
+                    while delay is not None and delay < cooldown:
+                        later = next(delays)
+                        delay = None if later is None else delay + later
                 if delay is None:
                     raise ModelConnectionError(settings.base_url, error, bound.api_key) from error
                 logger.warning("model request retry in %ss after %s", delay, type(error).__name__)
             else:
+                dns.retry_at = dns.expires = 0.0
                 if delay is None or (response.status_code != 429 and response.status_code < 500):
                     break
                 logger.warning("model request retry in %ss after HTTP %s", delay, response.status_code)
-            if on_retry is not None:
-                on_retry()
             await asyncio.sleep(delay)
         if not response.is_success:
             fragment = response.text.replace(bound.api_key, '[hidden]')[:2000]
