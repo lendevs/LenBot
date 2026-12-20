@@ -50,7 +50,7 @@ from ..memory.service import MemoryService, MemorySettings, recall_cues
 from ..reference.library import ReferenceLibrary
 from ..reference.tool import changes_notice
 from ..platform.messages import UploadResult, plain_text
-from ..models.client import (ChatModel, ModelConnectionError, ModelHTTPError, ModelOutputLimitError,
+from ..models.client import (ChatModel, MissingAssistantContent, ModelConnectionError, ModelHTTPError, ModelOutputLimitError,
                              ModelProtocolError, ModelReply)
 from ..models.request import request_estimate, request_model
 from ..models.slots import ModelSlots
@@ -268,21 +268,29 @@ class Chat:
                         f"新回想正文估算 {content_tokens} token，超过本步回想预算 "
                         f"{recap_target.summary_budget_tokens}")
 
-        try:
-            reply = await request_model(
-                self.config, self.store, model, messages, tools, scene=self.config.scene, role=role,
-                turn_id=turn_id, slots=self.slots, direct=self.direct_request,
-                output_tokens=self.config.recap_output_tokens if role == "recap" else None,
-                validate=validate, append_to_scene=role == "mind",
-                expression_ids=self.expression_ids if role == "mind" else expression_ids,
-                input_estimate=input_estimate, notify=self.notify, recall_items=recall_items, quick=quick or role == "recap",
-                history_message_count=history_message_count,
-                trace=None if self.on_trace is None else lambda event: self.trace('turn.step', turn_id, **event))
-        except (ModelHTTPError, ModelConnectionError, TimeoutError) as error:
-            # A TimeoutError raised here is the request's own limit; the turn's deadline cancels from outside.
-            if model_role == "mind":
-                self.turn_model_failure = model_failure(error, self.now())
-            raise
+        for attempt in range(2):
+            try:
+                reply = await request_model(
+                    self.config, self.store, model, messages, tools, scene=self.config.scene, role=role,
+                    turn_id=turn_id, slots=self.slots, direct=self.direct_request,
+                    output_tokens=self.config.recap_output_tokens if role == "recap" else None,
+                    validate=validate, append_to_scene=role == "mind",
+                    expression_ids=self.expression_ids if role == "mind" else expression_ids,
+                    input_estimate=input_estimate, notify=self.notify, recall_items=recall_items, quick=quick or role == "recap",
+                    history_message_count=history_message_count,
+                    trace=None if self.on_trace is None else lambda event: self.trace('turn.step', turn_id, **event))
+                break
+            except MissingAssistantContent:
+                if role != "mind" or attempt:
+                    raise
+                # Re-enter admission and usage accounting without replaying the turn's tools.
+                self._check_stopped()
+                self.check_limits()
+            except (ModelHTTPError, ModelConnectionError, TimeoutError) as error:
+                # A TimeoutError raised here is the request's own limit; the turn's deadline cancels from outside.
+                if model_role == "mind":
+                    self.turn_model_failure = model_failure(error, self.now())
+                raise
         if role == "mind":
             self.turn_model_replies += 1
             self._unseen_tool_seq = None

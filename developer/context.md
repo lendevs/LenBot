@@ -64,6 +64,8 @@ send_file 返回可以操作的回执和原事件 ID，完整的平台原始帧�
 
 模型的响应完整存入原调用记录（包含 raw 响应），会话中保存真实的 assistant 和 tool 消息。
 
+`openai-chat` 的工具调用通过校验后，如果缺少 `content`，只在会话续接消息中补为 `null`。普通聊天（`mind`）收到 `finish_reason=stop` 且缺少 `content`、没有工具调用或拒绝信息时，会重新检查额度，用相同输入再请求一次。两次调用分别记录用量，服务商可能分别计费。显式的 `null`、空字符串、拒绝或工具格式错误都不会触发这次补试。
+
 - 绑定设置为 `history_policy=native` 时，原样续接。
 - 明确选择经过核对的 `omit-reasoning` 路由时，请求中省去可读的 `reasoning_content`，保留其他字段、签名和工具 ID。只有既没有内容、没有工具调用、也没有其他续接字段的纯思考 assistant 消息会被略去。这个路由自行维护签名续接，请求中带有一个稳定的 Session-Id，根据实例数据库、scene 和用途生成。
 

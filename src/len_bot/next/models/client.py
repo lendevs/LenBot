@@ -116,6 +116,10 @@ class ModelProtocolError(RuntimeError):
         self.token_usage = token_usage
 
 
+class MissingAssistantContent(ModelProtocolError):
+    """A completed assistant reply omitted content and requested no tools."""
+
+
 class ModelOutputLimitError(ModelProtocolError):
     """The provider stopped at this request's output allowance."""
 
@@ -253,7 +257,9 @@ def parse_chat_completion(body: object) -> ModelReply:
         message = choice["message"]
         if not isinstance(message, dict) or message.get("role") != "assistant":
             raise ValueError("expected an assistant message")
-        content = message["content"]
+        if message.get("refusal") not in (None, ""):
+            raise ModelProtocolError("模型拒绝回复", response=body, usage=usage, token_usage=token_usage)
+        content = message.get("content")
         if content is not None and not isinstance(content, str):
             raise ValueError("assistant content must be a string or null")
 
@@ -289,6 +295,14 @@ def parse_chat_completion(body: object) -> ModelReply:
             raise ValueError("duplicate tool call ids")
         if (finish_reason == "tool_calls") != bool(calls):
             raise ValueError("finish_reason and tool calls disagree")
+        if "content" not in message:
+            if "function_call" in message:
+                raise ValueError("unsupported assistant function_call")
+            if not calls:
+                raise MissingAssistantContent("模型普通回复缺少 content 字段", response=body,
+                                              usage=usage, token_usage=token_usage)
+            # Only the continuation needs an explicit null. Preserve the provider's raw response.
+            message = {**message, "content": None}
 
     except (KeyError, TypeError, ValueError) as error:
         fragment = json.dumps(body, ensure_ascii=False, default=repr)[:500]
