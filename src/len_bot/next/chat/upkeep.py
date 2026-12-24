@@ -582,8 +582,9 @@ class SessionUpkeep:
 
     def _auto_retry(self, scene: str) -> bool:
         """Queue a failed or interrupted pass again, a few times in a row and after a pause."""
-        if (self._failures.get(scene, 0) >= AUTO_RETRIES
-                or self.store.now() - self._failed_at.get(scene, 0.0) < RETRY_DELAY_SECONDS):
+        failures = self._failures.get(scene, 0)
+        if (failures >= AUTO_RETRIES
+                or self.store.now() - self._failed_at.get(scene, 0.0) < RETRY_DELAY_SECONDS * max(1, failures)):
             return False
         if scene in self.parts["effects"]:
             latest = self.effects.latest_call(scene)
@@ -598,12 +599,12 @@ class SessionUpkeep:
         if plan is None and scene not in self._retry and self._blocked(scene) and self._auto_retry(scene):
             requested = self._force.get(scene)
             plan = await self._plan(scene)
-        if plan is None or self.fork is None:
+        if plan is None or self.fork is None or self.mind.recovery_delay():
             return False
         async with self._concurrency:
             fork = await self.fork(scene)
-            if fork is None:
-                # The scene is in a turn; its end wakes this worker again.
+            if fork is None or self.mind.recovery_delay():
+                # Admission and the fork can span a pause. Keep this pass pending until the next wake.
                 return False
             # A request received during planning or the history fork belongs to the next pass.
             if self._force.get(scene) is requested:

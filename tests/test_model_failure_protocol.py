@@ -1,7 +1,9 @@
 """Provider failures, recap budgets and explicit thinking options at the HTTP boundary."""
+import asyncio
 import json
 import logging
 from pathlib import Path
+import socket
 
 import httpx
 import pytest
@@ -161,7 +163,6 @@ def test_provider_failures_in_logs_overview_and_call_detail(tmp_path, caplog, st
                     base_url='https://fixture.invalid/')
                 await request_model(config, store, model, [{'role': 'user', 'content': '测试'}], [],
                                     scene=SCENE, role='recap')
-    import asyncio
     asyncio.run(fail_twice())
     assert hint in caplog.text and 'fixture-request-42' in caplog.text
     async def check(client):
@@ -206,6 +207,100 @@ def fixture_settings(**changes):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('configured,expected', [(None, 90), (60, 60), (30, 30), (120, 120)])
+async def test_upkeep_timeout_reaches_transport_and_call_record_only_for_this_request(tmp_path, configured, expected):
+    config = instance(tmp_path)
+    if configured is not None:
+        path = tmp_path / 'lenbot.config.json'
+        source = json.loads(path.read_text())
+        source['models']['roles']['mind']['timeout_seconds'] = configured
+        path.write_text(json.dumps(source))
+        config = load_host_config(tmp_path)
+    timeout = configured if configured is not None else 60
+    seen = []
+
+    def respond(request):
+        seen.append(request.extensions['timeout']['read'])
+        return httpx.Response(200, json=json.loads(FIXTURE.read_text()))
+
+    with Store(config.database) as store:
+        async with ChatModel(config.model_settings('mind')) as model:
+            await model._client.aclose()
+            model._client = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url='https://fixture.invalid/',
+                                             timeout=timeout)
+            for role in ('upkeep', 'mind'):
+                await request_model(config, store, model, [], [], scene=SCENE, role=role, quick=True)
+        records = store.db.execute('SELECT request FROM model_calls ORDER BY id')
+        assert [json.loads(row[0])['settings']['timeout_seconds'] for row in records] == [expected, timeout]
+        assert seen == [expected, timeout]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('wrapped', [True, False])
+async def test_dns_failure_suppresses_immediate_resends_until_a_real_request_recovers(monkeypatch, wrapped):
+    from len_bot.next.models import client
+    now = 1000.0
+    monkeypatch.setattr(client, 'monotonic', lambda: now)
+    attempts, retries = [], []
+    offline = True
+
+    def respond(request):
+        attempts.append(request)
+        if offline:
+            if wrapped:
+                raise httpx.ConnectError('lookup failed') from socket.gaierror(-3, 'temporary failure')
+            raise httpx.ConnectError('[Errno 11001] getaddrinfo failed')
+        return httpx.Response(200, json=json.loads(FIXTURE.read_text()))
+
+    async def unexpected_lookup(*args, **kwargs):
+        pytest.fail('recovery must not contact a resolver separately')
+
+    monkeypatch.setattr(asyncio.get_running_loop(), 'getaddrinfo', unexpected_lookup)
+    settings = fixture_settings(retry_delays_seconds=(0, 0), proxy='http://proxy.invalid')
+    async with ChatModel(settings) as model:
+        await model._client.aclose()
+        model._client = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url=settings.base_url)
+        for delay in (3, 6, 12, 20, 20):
+            with pytest.raises(ModelConnectionError, match='lookup failed|getaddrinfo failed'):
+                await model.complete([], [], on_retry=lambda: retries.append(True))
+            assert model.recovery_delay() == delay
+            now += delay
+        offline = False
+        assert (await model.complete([], [])).text
+        assert model.recovery_delay() == 0
+        offline = True
+        with pytest.raises(ModelConnectionError):
+            await model.complete([], [])
+        assert model.recovery_delay() == 3
+        assert len(attempts) == 7 and not retries
+
+
+@pytest.mark.asyncio
+async def test_concurrent_scenes_share_a_failed_dns_retry_and_rebind_clears_it(monkeypatch):
+    from len_bot.next.models import client
+    now, attempts = 1000.0, []
+    monkeypatch.setattr(client, 'monotonic', lambda: now)
+
+    async def offline(request):
+        attempts.append(request)
+        await asyncio.sleep(0)
+        raise httpx.ConnectError('getaddrinfo failed')
+
+    async with ChatModel(fixture_settings()) as model:
+        await model._client.aclose()
+        model._client = httpx.AsyncClient(transport=httpx.MockTransport(offline), base_url=model.settings.base_url)
+        with pytest.raises(ModelConnectionError):
+            await model.complete([], [])
+        now += 3
+        results = await asyncio.gather(*(model.complete([], []) for _ in range(5)), return_exceptions=True)
+        assert all(isinstance(error, ModelConnectionError) for error in results)
+        assert len(attempts) == 2
+        assert model.recovery_delay() == 6
+        await model.rebind(fixture_settings(proxy='http://proxy.invalid'))
+        assert model.recovery_delay() == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failure,expected', [
     (httpx.ConnectError('[Errno 61] Connection refused'), '无法连接服务商地址'),
     (httpx.ProxyError('407 Proxy Authentication Required'), '代理连接失败'),
@@ -228,7 +323,6 @@ async def test_unreachable_provider_names_address_after_retries(failure, expecte
 
 @pytest.mark.asyncio
 async def test_model_deadline_keeps_timeout_type_and_says_what_to_change():
-    import asyncio
     async def respond(request):
         await asyncio.sleep(1)
         return httpx.Response(200, json={})
