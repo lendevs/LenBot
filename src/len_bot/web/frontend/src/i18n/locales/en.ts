@@ -132,6 +132,7 @@ export default {
       theme: 'Appearance',
       themes: { system: 'System', light: 'Light', dark: 'Dark' },
       language: 'Language',
+      refreshPanel: 'Refresh panel',
       restart: 'Restart LenBot',
       logout: 'Sign out',
       logoutTitle: 'Sign out?',

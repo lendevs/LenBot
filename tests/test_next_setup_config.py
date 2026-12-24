@@ -350,6 +350,7 @@ def test_local_setup_keeps_the_chosen_port_and_serves_the_panel_frontend(tmp_pat
             assert (await client.get('/api/panel-context')).json() == {'mode': 'setup', 'home': '/setup'}
             index = await client.get('/')
             assert index.status_code == 200 and index.text == '<div id="app"></div>'
+            assert index.headers['cache-control'] == 'no-store'
             assert (await client.get('/assets/entry.js')).status_code == 200
             assert (await client.get('/api/setup/protocols')).status_code == 401
             assert (await client.get('/api/setup/missing')).status_code == 404

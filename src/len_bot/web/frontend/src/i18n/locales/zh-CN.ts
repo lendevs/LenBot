@@ -128,6 +128,7 @@ export default {
       theme: '外观',
       themes: { system: '跟随系统', light: '浅色', dark: '深色' },
       language: '语言',
+      refreshPanel: '刷新面板',
       restart: '重启 LenBot',
       logout: '退出登录',
       logoutTitle: '退出登录？',

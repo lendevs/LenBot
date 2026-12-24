@@ -43,7 +43,8 @@ def mount_panel(app: FastAPI, *, mode: Literal["isolated", "isolated-multi", "se
         problem = missing_build(dist)
         if problem is not None:
             return error_response(503, problem)
-        return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
+        # Only the entry point has a stable URL. Vite fingerprints the assets it references.
+        return FileResponse(dist / "index.html", headers={"Cache-Control": "no-store"})
 
     @app.get("/{full_path:path}")
     async def unknown_path(full_path: str):
