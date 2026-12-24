@@ -144,7 +144,7 @@ def _entry(directory: Path) -> dict:
                 "platforms": manifest.platforms, "reload": manifest.reload,
                 "fields": _field_info(manifest),
                 # This directory's own declaration, so a candidate shows its permissions before it is applied;
-                # None: undeclared, every capability (the same shape as the running plugin's state).
+                # None: undeclared (the same shape as the running plugin's state).
                 "permissions": (None if manifest.permissions is None else
                                 [{"name": name, "title": PERMISSION_TITLES[name]} for name in manifest.permissions]),
                 "isolation": manifest.isolation, "chat_platforms": manifest.chat_platforms}

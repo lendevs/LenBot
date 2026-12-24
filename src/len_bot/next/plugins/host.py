@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 import importlib.util
@@ -23,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, Valid
 
 from ..config import HostConfig
 from ..tools.external_tools import ExternalTool
+from ..platform.adapter import PlatformCallError
 from ..platform.identity import MENTION_ALL
 from ..platform.messages import ChatMessage, Segment
 from ..media.images import image_url, platform_reference
@@ -127,6 +129,7 @@ class Loaded:
     disabled_patterns: list[Pattern] = field(default_factory=list)
     disabled_rules: tuple[str, ...] = ()
     notices: dict[str, str] = field(default_factory=dict)                   # type -> method
+    message_hook: tuple[str, str] | None = None                            # description, method
     tools: dict[str, ToolEntry] = field(default_factory=dict)
     unavailable_tools: dict[str, str] = field(default_factory=dict)
     recall: str | None = None                                               # method
@@ -320,6 +323,13 @@ class PluginHost:
                         item.expression.pattern == mark[1].pattern for item in record.patterns):
                     raise ValueError(f"正则规则 {mark[1].pattern!r} 已注册")
                 record.patterns.append(Pattern(mark[1], mark[2], attribute, mark[3]))
+            elif mark[0] == "message":
+                if record.message_hook is not None:
+                    raise ValueError("on_message 入口只能有一个")
+                probe = getattr(cls, "message_probe", None)
+                if not callable(probe) or inspect.iscoroutinefunction(probe):
+                    raise ValueError("on_message 需要同步的 message_probe 方法")
+                record.message_hook = (mark[1], attribute)
             elif mark[0] == "notice":
                 if mark[1] in record.notices:
                     raise ValueError(f"通知 {mark[1]} 在本插件重复登记")
@@ -463,8 +473,8 @@ class PluginHost:
         return record
 
     def _permit(self, record: Loaded, permission: str) -> Loaded:
-        """A capability the manifest's ``permissions`` must list; manifests without the field keep all."""
-        if record.manifest is not None and not record.manifest.granted(permission):
+        """Check the plugin's declared capabilities and legacy defaults."""
+        if record.manifest is None or not record.manifest.granted(permission):
             raise PermissionError(f"插件 {record.name} 未在 plugin.toml 的 permissions 中声明 {permission}"
                                   f"（{PERMISSION_TITLES[permission]}）")
         return record
@@ -552,6 +562,32 @@ class PluginHost:
                       else part for part in parts]
         sent = await self.runtime.chats[scene].expression.send_plugin_content(plugin, safe_parts, reply_to=reply_to)
         return sent if omitted is None else replace(sent, report=f"{sent.report}；{omitted}")
+
+    async def recall_message(self, plugin: str, scene: str, message_id: str) -> None:
+        """OneBot delete_msg carries no group ID. Establish the target from this scene's stored message."""
+        self._permit(self._speaking(plugin, scene), "moderate")
+        if re.fullmatch(r"onebot:group:[1-9][0-9]*", scene) is None or self.config.delivery != "live":
+            raise PermissionError("只允许在实际投递的 OneBot 群内撤回消息")
+        if (type(message_id) is not str or re.fullmatch(r"-?[1-9][0-9]{0,9}", message_id) is None
+                or not -(1 << 31) <= int(message_id) < (1 << 31)):
+            raise ValueError("OneBot 消息 ID 必须是非零有符号 32 位整数的十进制字符串")
+        if self.runtime is None or scene not in self.runtime.runners:
+            raise RuntimeError("插件宿主尚未接入运行中的场景")
+        target = self.runtime.store.find_message(scene, message_id)
+        if (target is None or target.scene != scene or target.platform != "onebot"
+                or target.platform_message_id != message_id or target.bot_id != self.bot_for(scene)
+                or target.send_status != "received" or target.is_self or target.sender.uid == target.bot_id):
+            raise PermissionError("只能撤回当前 Bot 在本群收到的消息")
+        if target.recalled:
+            raise ValueError("消息已撤回")
+        try:
+            receipt = await self.runtime.platform_call("delete_msg", {"message_id": int(message_id)}, scene=scene)
+        except (PlatformCallError, TimeoutError):
+            # Transport errors may include a raw HTTP response.
+            raise RuntimeError("OneBot 撤回请求未获确认") from None
+        if (not isinstance(receipt, dict) or receipt.get("status") != "ok"
+                or type(receipt.get("retcode")) is not int or receipt["retcode"] != 0):
+            raise RuntimeError("OneBot 未确认撤回消息")
 
     def emit_event(self, plugin: str, scene: str, text: str) -> None:
         self._permit(self._speaking(plugin, scene), "events")
@@ -927,6 +963,8 @@ class PluginHost:
                 mentions = True
                 pieces.append(" ")
             else:
+                if self.plugins and any(part.type == "image" for part in message.segments):
+                    return self._match_image(message)
                 return None
         text = "".join(pieces).strip()
         eligible = {name: item for name, item in self.plugins.items()
@@ -945,6 +983,26 @@ class PluginHost:
         for record, item in patterns:
             if (match := item.expression.fullmatch(text)) is not None:
                 return Matched(record, f"正则 {item.expression.pattern!r}", item.method, (match,))
+        return None
+
+    def _match_image(self, message: ChatMessage) -> Matched | None:
+        if (not message.scene.startswith("onebot:group:") or message.platform != "onebot"
+                or message.send_status != "received" or message.recalled):
+            return None
+        for record in self.plugins.values():
+            if record.message_hook is None or record.status != "running" or message.scene not in record.scenes:
+                continue
+            try:
+                # Matching precedes storage. A probe must not change the message the host will store.
+                claimed = record.instance.message_probe(record.context, deepcopy(message))
+                if type(claimed) is not bool:
+                    raise TypeError("message_probe 必须返回 bool")
+            except Exception as error:
+                self._record(record, "message_probe", error)
+                continue
+            if claimed:
+                description, method = record.message_hook
+                return Matched(record, description, method)
         return None
 
     def message_report(self, message: ChatMessage, matched: Matched, result: str) -> str:
@@ -1214,7 +1272,7 @@ class PluginHost:
                 "description": None if record.manifest is None else record.manifest.description,
                 "isolation": None if record.manifest is None else record.manifest.isolation,
                 "chat_platforms": None if record.manifest is None else record.manifest.chat_platforms,
-                # None: the manifest does not declare permissions and keeps every capability.
+                # None: the manifest does not declare permissions.
                 "permissions": (None if record.manifest is None or record.manifest.permissions is None else
                                 [{"name": name, "title": PERMISSION_TITLES[name]}
                                  for name in record.manifest.permissions]),

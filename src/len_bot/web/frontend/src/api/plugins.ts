@@ -80,7 +80,7 @@ export interface AvailableEntry {
   platforms?: string[]
   reload?: 'plugin' | 'host'
   fields?: ConfigField[]
-  /** null: undeclared, the plugin keeps every capability. */
+  /** null: undeclared, the plugin keeps legacy capabilities. */
   permissions?: Permission[] | null
   isolation?: 'inline' | 'process'
   /** Chat platforms whose groups may enable the plugin; null: every platform. */

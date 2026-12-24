@@ -45,6 +45,16 @@ def regex(pattern: str, description: str, *, priority: int = 0):
     return _mark(("regex", re.compile(pattern), description, priority))
 
 
+def on_message(description: str):
+    """Claim OneBot group messages containing images when synchronous message_probe(self, ctx, message) returns True.
+
+    One inline handler per plugin, called with (self, ctx: Invocation).
+    """
+    if not description.strip():
+        raise ValueError("on_message 需要非空说明")
+    return _mark(("message", description.strip()))
+
+
 def on_notice(notice: str):
     """OneBot ``notice_type`` or ``notice_type.sub_type``; handler ``(self, ctx, notice: Notice)``."""
     if not re.fullmatch(r"[a-z_]+(\.[a-z_]+)?", notice):
@@ -211,6 +221,7 @@ class HostPort(Protocol):
     async def fetch_media(self, plugin: str, scene: str, segment: Segment, max_bytes: int) -> bytes: ...
     async def send_text(self, plugin: str, scene: str, text: str, reply_to: str | None) -> Sent: ...
     async def send_parts(self, plugin: str, scene: str, parts: Sequence[Content], reply_to: str | None) -> Sent: ...
+    async def recall_message(self, plugin: str, scene: str, message_id: str) -> None: ...
     def emit_event(self, plugin: str, scene: str, text: str) -> None: ...
     def quiet(self, plugin: str, scene: str, seconds: float | None, direct: Literal["allow", "defer"]) -> None: ...
     def recent_messages(self, plugin: str, scene: str, limit: int) -> list[ChatMessage]: ...
@@ -462,6 +473,19 @@ class Invocation:
         """Send in this scene; a command reply quotes the command message."""
         reply_to = None if self.message is None else self.message.platform_message_id
         return await self.plugin.send(self.scene, text, reply_to=reply_to)
+
+    async def recall_message(self, message_id: str | None = None) -> None:
+        """Recall a received message in this OneBot group, by default the triggering message.
+
+        Inline only. Requires explicit ``moderate`` permission. Returns only on OneBot confirmation.
+        """
+        if message_id is None:
+            if self.message is None or self.message.platform_message_id is None:
+                raise ValueError("撤回需要触发消息或明确的平台消息 ID")
+            if self.message.scene != self.scene:
+                raise PermissionError("触发消息不属于当前群")
+            message_id = self.message.platform_message_id
+        await self.plugin.host.recall_message(self.plugin.name, self.plugin._scene(self.scene), message_id)
 
     async def generate(self, prompt: str, *, role: GenerationRole = "mind", system: str | None = None) -> str:
         return await self.plugin.generate(self.scene, prompt, role=role, system=system)

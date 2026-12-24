@@ -215,6 +215,9 @@ class RemoteHost:
     async def send_parts(self, plugin, scene, parts, reply_to):
         return sent_from(await self.channel.call("send_parts", scene, [part_value(part) for part in parts], reply_to))
 
+    async def recall_message(self, plugin, scene, message_id):
+        raise RuntimeError("进程隔离的插件暂不支持撤回消息")
+
     async def get_kv(self, plugin, key, default):
         return await self.channel.call("get_kv", key, default)
 

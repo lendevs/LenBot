@@ -53,8 +53,9 @@ permissions = ["send", "history"]
 | `network` | Download public images via `fetch_image` |
 | `schedule` | Register cron jobs via `ctx.cron` |
 | `configure` | Save the plugin's own settings via `ctx.update_config` (0.2.1+) |
+| `moderate` | Recall received messages in the current OneBot group via `ctx.recall_message`. Explicit opt-in required. |
 
-Plugin-local KV, `data_dir`, logging, commands, message rules, tools, and notices require no permission entry. Duplicate or unknown permission names invalidate the manifest. Manifests without `permissions` retain full capabilities and appear as **Undeclared permissions** in the panel. New plugins and official plugins declare the exact capabilities they call.
+Plugin-local KV, `data_dir`, logging, commands, message rules, tools, and notices require no permission entry. Duplicate or unknown permission names invalidate the manifest. Manifests without `permissions` retain legacy capabilities, exclude `moderate`, and appear as **Undeclared permissions** in the panel. New plugins and official plugins declare the exact capabilities they call.
 
 ### Updating the plugin's own settings
 
@@ -136,7 +137,7 @@ See [plugin-examples.md](plugin-examples.md) for standalone plugins and [plugin-
 ## Entry points
 
 ```python
-from len_bot.plugin import Plugin, Invocation, command, fullmatch, regex, tool, background, on_notice
+from len_bot.plugin import Plugin, Invocation, command, fullmatch, regex, tool, background, on_message, on_notice
 ```
 
 | Decorator | Async handler signature | Behavior |
@@ -145,6 +146,7 @@ from len_bot.plugin import Plugin, Invocation, command, fullmatch, regex, tool, 
 | `@fullmatch("live today", "Description")` | `self, ctx: Invocation` | Matches exact trimmed plain text |
 | `@regex(r"find (?P<name>.+)", "Description", priority=0)` | `self, ctx: Invocation, match` | Python `re.fullmatch`; read named groups from `match` |
 | `@on_notice("group_increase")` | `self, ctx: Invocation, notice` | Notice type or `type.sub_type`; see [Notices](#notices) |
+| `@on_message("Check images")` | `self, ctx: Invocation` | Conditionally handle OneBot group messages containing images in inline plugins |
 | `@tool("plugin_read", "Full description", summary="Short summary", needs_source=False)` | `self, ctx: Invocation, ...` | Typed schema for chat model tool discovery; returns `str` or JSON value |
 | `@background(every="5m")` | `self, ctx: PluginContext` | Waits one interval after each run finishes (minimum 10 seconds) |
 | `@recall()` | `self, request: RecallRequest` | Supplies per-turn automatic recall when `memory_plugin` names this plugin |
@@ -158,6 +160,14 @@ Plugin commands match before built-in host commands. Registering `/角色` overr
 Operators can disable individual text rules per plugin via `plugins.disabled_rules` in `lenbot.config.json` (for example `"disabled_rules": {"group_digest": ["/群日报"]}` using `/command`, exact text, or regex pattern strings); disabled rules pass through as normal chat messages.
 
 Handler return values are recorded as background context for subsequent chat turns; sending a message to the scene requires `await ctx.reply(...)`. If a `@tool` calls a model internally, state that in its description.
+
+### Group images and message recall
+
+Both features require `isolation = "inline"`. Register at most one `@on_message("Description")` per plugin and implement synchronous `message_probe(self, ctx: PluginContext, message: ChatMessage) -> bool`. After checking `wait_message`, the host passes a copy of each incoming message containing an image in an open OneBot group that enables the plugin. Keep this check fast because it runs before storage. The first `True` claims the entire message without waking the model. A false result, exception or non-boolean result leaves it unclaimed by that plugin. Download media in the async handler with `ctx.fetch_media`, which requires `history`.
+
+Declare `permissions = ["moderate"]` explicitly and set `requires_lenbot` to require the first release supporting this capability. Use `await ctx.recall_message()` for the triggering message or pass a `platform_message_id` from the same group to `Invocation.recall_message(message_id: str | None = None)`. IDs are canonical decimal strings representing nonzero signed 32-bit integers. With `delivery = "live"`, the bot can recall stored, unrecalled messages it received from others in the current group. The bot also needs the appropriate group privileges.
+
+The method returns `None` only when OneBot confirms `delete_msg` with `status == "ok"` and integer `retcode == 0`. Permission and scope violations raise `PermissionError`, invalid IDs and already recalled messages raise `ValueError`, and unconfirmed actions raise `RuntimeError`. The host never retries automatically. The platform notice updates the stored recall flag. Tests can set an ID with `PluginTest.message("", parts=[...], message_id="-42")`. Simulated delivery blocks recall.
 
 ### Automatic recall
 

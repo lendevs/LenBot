@@ -22,6 +22,12 @@ from len_bot.plugin import Invocation, Notice, Plugin, command, fullmatch, on_no
 
 部署方可以在根配置的 `plugins.disabled_rules` 里关掉插件的某几条规则，例如 `{"group_digest": ["/群日报"]}`，被关掉的文字按普通聊天处理。
 
+## OneBot 群图片与撤回
+
+同进程插件可以登记一个 `@on_message("检查图片")` 异步处理器，参数为 `self, ctx: Invocation`。在 `wait_message` 之后，宿主将含图消息的副本交给同步的 `message_probe(self, ctx: PluginContext, message: ChatMessage) -> bool`。首个返回 `True` 的插件接管整条消息，不唤醒模型。探测只做快速判断，图片下载和检查留给处理器。
+
+显式声明 `moderate` 后，处理器可用 `await ctx.recall_message()` 撤回触发消息，或传入本群已收消息的 `platform_message_id` 字符串。仅限实际投递、已开启且启用该插件的 OneBot 群，不能撤回 Bot 自己的消息。只有平台确认后才返回 `None`，失败或未确认均抛异常。用 `ctx.fetch_media` 读取图片还需要 `history`。
+
 ## 通知
 
 ```python
