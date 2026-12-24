@@ -9,11 +9,14 @@ import pytest
 
 from len_bot.next.chat.session import Chat
 from len_bot.next.config import load_config
-from len_bot.next.models.client import ChatModel
+from len_bot.next.models.client import ChatModel, MissingAssistantContent
+from len_bot.next.models.limits import LimitReached, ModelBudget
+from len_bot.next.models.slots import ModelSlots
 from len_bot.next.persona.profile import load_persona
 from len_bot.next.platform.onebot_messages import parse_message
 from len_bot.next.storage.store import Store
 
+from test_next_model import recorded_response, recorded_text_response
 from test_next_native_models import peer_server
 
 SCENE = 'onebot:group:80001'
@@ -108,6 +111,91 @@ async def _turn(config, persona, replies, later: list[tuple[int, str]] = (), wra
                 result = await chat.run_turn(batch=batch, append_new=append_new, wait_for_messages=_unused_wait,
                                              attention_state={}, direct=True)
     return result, [body for _, _, body in received]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('omit_content', [False, True])
+async def test_missing_content_repeats_only_the_followup_request(tmp_path, omit_content):
+    config, persona = _instance(tmp_path)
+    first = recorded_response()
+    message = first['choices'][0]['message']
+    if omit_content:
+        del message['content']
+    else:
+        message['content'] = '准备回复'
+    message['tool_calls'][0]['function'] = {'name': 'say', 'arguments': json.dumps({'content': '好', 'end_turn': False})}
+    missing = recorded_text_response()
+    del missing['choices'][0]['message']['content']
+    result, bodies = await _turn(config, persona, [
+        (200, 'application/json', json.dumps(body).encode()) for body in (first, missing, recorded_text_response())
+    ])
+    assert result['status'] == 'settled', result['error']
+    assert result['model_replies'] == 2 and len(result['expressions']) == 1
+    assert len(bodies) == 3 and bodies[1] == bodies[2]
+    assert bodies[1]['messages'][-1]['role'] == 'tool'
+    assert bodies[1]['messages'][-2]['content'] == message.get('content')
+    with Store(config.database) as store:
+        calls = store.db.execute('SELECT error, mind_entry_seq FROM model_calls ORDER BY id').fetchall()
+        assert [(error is None, seq is not None) for error, seq in calls] == [(True, True), (False, False), (True, True)]
+        assert [row[0] for row in store.db.execute('SELECT output FROM usage ORDER BY id')] == [388, 382, 382]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role,limit,expected', [
+    ('mind', None, 2), ('mind', 100, 1), ('recap', None, 1), ('vision', None, 1),
+])
+async def test_missing_content_retry_respects_role_and_budget(tmp_path, role, limit, expected):
+    config, persona = _instance(tmp_path)
+    config.limits.daily_tokens = limit
+    body = recorded_text_response()
+    del body['choices'][0]['message']['content']
+    body['choices'][0]['message']['reasoning_content'] = 'private'
+    received = []
+    server = await peer_server([(200, 'application/json', json.dumps(body).encode())] * 3, received)
+    config.models.providers['synthetic'].base_url = f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1'
+    async with server, ChatModel(config.model_settings('mind')) as model:
+        with Store(config.database) as store:
+            slots = ModelSlots(1)
+            slots.admit = ModelBudget(config, store).check
+            chat = Chat(config, persona, store, model, vision=model, slots=slots)
+            with pytest.raises(LimitReached if limit else MissingAssistantContent) as failure:
+                await chat.request(store.start_turn(SCENE), role, [{'role': 'user', 'content': '你好'}], [])
+            assert len(received) == expected
+            if not limit:
+                assert failure.value.response == body and 'private' not in str(failure.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason,fields,status', [
+    ('stop', {'content': None}, 'settled'),
+    ('stop', {'content': ''}, 'settled'),
+    ('stop', {'refusal': 'declined'}, 'error'),
+    ('stop', {'content': None, 'refusal': 'declined'}, 'error'),
+    ('stop', {'content': 'text', 'refusal': 'declined'}, 'error'),
+    ('stop', {'function_call': {'name': 'say', 'arguments': '{}'}}, 'error'),
+    ('stop', {'tool_calls': {}}, 'error'),
+    ('tool_calls', {'tool_calls': []}, 'error'),
+    ('content_filter', {}, 'error'),
+    ('length', {}, 'error'),
+])
+async def test_other_chat_replies_never_trigger_a_content_retry(tmp_path, reason, fields, status):
+    config, persona = _instance(tmp_path)
+    body = {'choices': [{'finish_reason': reason, 'message': {'role': 'assistant', **fields}}]}
+    result, bodies = await _turn(config, persona, [(200, 'application/json', json.dumps(body).encode())] * 2)
+    assert result['status'] == status and len(bodies) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason,refusal', [('stop', None), ('tool_calls', 'declined')])
+async def test_contradictory_tool_reply_is_neither_executed_nor_retried(tmp_path, reason, refusal):
+    config, persona = _instance(tmp_path)
+    body = recorded_response()
+    choice = body['choices'][0]
+    del choice['message']['content']
+    choice['message']['refusal'] = refusal
+    choice['finish_reason'] = reason
+    result, bodies = await _turn(config, persona, [(200, 'application/json', json.dumps(body).encode())] * 2)
+    assert result['status'] == 'error' and result['failed_tools'] == 0 and len(bodies) == 1
 
 
 @pytest.mark.asyncio

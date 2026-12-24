@@ -63,6 +63,17 @@ def test_recorded_tool_call_keeps_native_continuation_and_usage():
     assert body["usage"]["total_tokens"] == 4333  # Retained, not forced to match the components.
 
 
+def test_tool_only_reply_normalizes_only_the_continuation():
+    body = recorded_response()
+    message = body["choices"][0]["message"]
+    del message["content"]
+    message["reasoning_content"] = "private"
+    reply = parse_chat_completion(body)
+    assert reply.text == "" and reply.message == {**message, "content": None}
+    assert "content" not in message and reply.response == body
+    assert [call.id for call in reply.tool_calls] == [message["tool_calls"][0]["id"]]
+
+
 def test_recorded_response_with_injected_native_extension_keeps_it_unchanged():
     body = recorded_response()
     message = body["choices"][0]["message"]
@@ -93,6 +104,8 @@ def test_recorded_text_response_accepts_null_tool_calls_and_preserves_native_ext
     ("change", "reason"),
     [
         (lambda body: body["choices"][0].update(finish_reason="length"), "finish_reason"),
+        (lambda body: body["choices"][0]["message"]["tool_calls"].extend(
+            body["choices"][0]["message"]["tool_calls"]), "duplicate tool call ids"),
         (
             lambda body: body["choices"][0]["message"]["tool_calls"][0]["function"].update(
                 arguments='{"offset":'
@@ -113,8 +126,11 @@ def test_recorded_text_response_accepts_null_tool_calls_and_preserves_native_ext
         ),
     ],
 )
-def test_recorded_response_fault_injections_fail_before_tool_execution(change, reason):
+@pytest.mark.parametrize("omit_content", [False, True])
+def test_recorded_response_fault_injections_fail_before_tool_execution(change, reason, omit_content):
     body = recorded_response()
+    if omit_content:
+        del body["choices"][0]["message"]["content"]
     change(body)
     with pytest.raises(ModelProtocolError) as failure:
         parse_chat_completion(body)
