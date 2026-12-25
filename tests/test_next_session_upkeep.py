@@ -834,3 +834,59 @@ async def test_memory_tools_share_draft_and_publish_on_win32_encoded_paths(tmp_p
         scene_root = memory.backend.root / 'scenes' / 'onebot%3Agroup%3A80001'
         assert (scene_root / 'events' / '%E6%96%B0%E4%BA%8B%E4%BB%B6.md').exists()
         assert (scene_root / 'people' / 'onebot%3A70001' / 'profile.md').exists()
+
+@pytest.mark.asyncio
+async def test_due_memory_range_keeps_its_tail_after_failure(tmp_path):
+    busy = (503, 'application/json', b'{}')
+    async with _upkeep(tmp_path, [_text({}), busy, _text({})]) as (upkeep, store, memory, forks, bodies):
+        now = 1790000001.0
+        store.now = lambda: now
+        await upkeep.disable(SCENE, 'expressions')
+        await upkeep.disable(SCENE, 'jargon')
+        ingest = upkeep.config.memory.ingest
+        ingest.min_messages = 80
+        ingest.idle_seconds = 0
+        for i in range(79):
+            _receive(store, f'样本{i}', 70002, 50001 + i)
+        assert not await upkeep._step(SCENE)
+        _receive(store, '尾段末条', 70002, 50080)
+        end = store.max_message_seq(SCENE)
+        assert await upkeep._step(SCENE)
+        first = memory.jobs.after(SCENE)
+        assert first < end and memory.jobs.latest(SCENE)['details']['message_count'] == 50
+
+        _receive(store, '下轮才处理', 70002, 50081)
+        assert await upkeep._step(SCENE)
+        assert memory.jobs.latest(SCENE)['status'] == 'failed'
+        assert memory.jobs.after(SCENE) == first
+        now += 61
+        assert await upkeep._step(SCENE)
+        assert memory.jobs.after(SCENE) == end
+        assert memory.jobs.latest(SCENE)['details']['message_count'] == 30
+        assert '尾段末条' in str(bodies()[-1]['messages'])
+        assert '下轮才处理' not in str(bodies()[-1]['messages'])
+        assert not await upkeep._step(SCENE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('retry', [True, False])
+async def test_memory_uses_own_prefix_for_large_history_or_retry(tmp_path, retry):
+    replies = [(503, 'application/json', b'{}')] * 2 if retry else []
+    async with _upkeep(tmp_path, [*replies, _text({})]) as (upkeep, store, memory, forks, bodies):
+        now = 1790000001.0
+        store.now = lambda: now
+        _receive(store, '本轮记录', 70002, 50001)
+        store.append(SCENE, {'role': 'user', 'content': '旧会话前缀' + ('长' * (1 if retry else 15000))})
+        upkeep.request(SCENE, 'memory')
+        assert await upkeep._step(SCENE)
+        if retry:
+            assert '旧会话前缀' in str(bodies()[0]['messages'])
+            now += 61
+            assert await upkeep._step(SCENE)
+            assert '旧会话前缀' in str(bodies()[1]['messages'])
+            now += 121
+            assert await upkeep._step(SCENE)
+        messages = bodies()[-1]['messages']
+        assert '旧会话前缀' not in str(messages)
+        assert '本轮记录' in messages[-1]['content']
+        assert memory.jobs.latest(SCENE)['status'] == 'complete'

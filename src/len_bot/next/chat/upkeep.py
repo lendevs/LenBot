@@ -46,6 +46,8 @@ AUTO_RETRIES = 3
 RETRY_DELAY_SECONDS = 60
 # After an unexpected worker error the scene waits this long before trying again.
 ERROR_BACKOFF_SECONDS = 60
+MEMORY_PASS_SIZE = 50
+MEMORY_PREFIX_TOKENS = 12_000
 EFFECT_BATCH = 10
 MEANING_BATCH = 20
 MAX_ITEMS = 20
@@ -266,6 +268,8 @@ class SessionUpkeep:
         self.parts: dict[str, set[str]] = {part: set() for part in PARTS}
         self._wake: dict[str, asyncio.Event] = {}
         self._force: dict[str, object] = {}
+        # A due range may span several passes. Progress still comes only from committed jobs.
+        self._split_through: dict[str, int] = {}
         self._retry: set[str] = set()
         self._effect_retry: dict[str, int] = {}
         self._failures: dict[str, int] = {}
@@ -319,6 +323,8 @@ class SessionUpkeep:
 
     async def disable(self, scene: str, part: str) -> None:
         self.parts[part].discard(scene)
+        if part == "memory":
+            self._split_through.pop(scene, None)
         if any(scene in scenes for scenes in self.parts.values()):
             return
         worker = self._workers.pop(scene, None)
@@ -483,9 +489,24 @@ class SessionUpkeep:
                     now - rows[0][2] >= settings.max_age_seconds
                     or (len(rows) >= settings.min_messages and now - last >= settings.idle_seconds)
                     for settings in thresholds)
+                # Test the configured trigger on the full candidate set before slicing.
+                # Otherwise an 80-message trigger could never fire on 50-message slices.
+                if "memory" in afters:
+                    boundary = self._split_through.get(scene)
+                    if boundary is not None and rows[0][0] <= boundary:
+                        rows = [row for row in rows if row[0] <= boundary]
+                        due = True
+                    elif boundary is not None:
+                        del self._split_through[scene]
+                    if due and len(rows) > MEMORY_PASS_SIZE:
+                        self._split_through[scene] = rows[-1][0]
+                        rows = rows[:MEMORY_PASS_SIZE]
                 if due:
                     plan.rows = rows
                     plan.memory_after = afters.get("memory")
+                    if plan.memory_after is not None and rows[-1][0] <= plan.memory_after:
+                        # A learning cursor behind memory must not move memory backwards.
+                        plan.memory_after = None
                     plan.expressions_after = afters.get("expressions")
                     plan.jargon_after = afters.get("jargon")
         # Judging known terms rides on a due pass, or one asked for; it never starts a pass by itself.
@@ -768,7 +789,12 @@ class SessionUpkeep:
         present = _present_ids(plan, history)
         session_through = await self.store.read(self.store.session_through, scene)
         archived = bool(plan.rows) and not present and plan.rows[0][0] <= session_through
-        if archived or estimate_text_request(history, [], 0) > self.config.compaction.input_tokens:
+        history_limit = self.config.compaction.input_tokens
+        if plan.memory_after is not None:
+            # Reuse the standalone archival prompt for large histories or repeated failures.
+            history_limit = min(history_limit, MEMORY_PREFIX_TOKENS)
+        if (archived or (plan.memory_after is not None and self._failures.get(scene, 0) >= 2)
+                or estimate_text_request(history, [], 0) > history_limit):
             history = [{"role": "system", "content": "按整理指令处理给出的群聊记录，最后返回 JSON 对象。"}]
             tools = [tool for tool in tools if plan.memory_after is not None and tool["function"]["name"] == "memory"]
             present = set()
