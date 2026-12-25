@@ -586,3 +586,63 @@ async def test_hand_over_folds_all_batches_and_unread_tool_blocks_compaction_pas
                 tool_msgs = [m for m in prepared.messages if m["role"] == "tool" and m["tool_call_id"] == "t_unread"]
                 assert len(tool_msgs) == 1
                 assert unread_marker in tool_msgs[0]["content"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('window', 'remaining', 'expected_calls'), [(64000, 3, 0), (64000, 90, 1), (8500, 3, 1)])
+async def test_native_auto_recap_reserves_time_only_when_original_fits(tmp_path, window, remaining, expected_calls):
+    config, persona = _chat_config(tmp_path, trigger=6500, window=window, max_output=512)
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(502, json={"error": {"message": "bad gateway"}})
+
+    with Store(config.database, now=lambda: START) as store:
+        for index in range(10):
+            store.append(SCENE, {"role": "user", "content": f"记录 {index}：" + ("长文本内容" * 120)})
+        store.append(SCENE, {"role": "user", "content": "最新一条短消息"})
+        async with ChatModel(config.model_settings("mind")) as mind:
+            await mind._client.aclose()
+            mind._client = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="https://fixture.invalid/")
+            chat = Chat(config, persona, store, mind, now=lambda: START)
+            turn_id = store.start_turn(SCENE)
+            async with asyncio.timeout(remaining) as chat.turn_deadline:
+                if window == 8500:
+                    with pytest.raises(ModelHTTPError):
+                        await chat.prepare_context(turn_id, observed_at=START)
+                else:
+                    prepared = await chat.prepare_context(turn_id, observed_at=START)
+                    assert "最新一条短消息" in str(prepared.messages)
+                    assert bool(chat._recap_cooldown_until) == bool(expected_calls)
+            assert len(calls) == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_optional_recap_timeout_keeps_history_and_outer_turn_alive(tmp_path, monkeypatch):
+    config, persona = _chat_config(tmp_path, trigger=6500, window=64000, max_output=512)
+    # Exercise the production deadline with a short test interval, not a five-second sleep.
+    monkeypatch.setattr("len_bot.next.chat.session.RECAP_MIN_SECONDS", 0.0)
+    started = asyncio.Event()
+
+    async def slow(request):
+        started.set()
+        await asyncio.sleep(10)
+        raise AssertionError("recap should have timed out")
+
+    with Store(config.database, now=lambda: START) as store:
+        for index in range(10):
+            store.append(SCENE, {"role": "user", "content": f"记录 {index}：" + ("长文本内容" * 120)})
+        store.append(SCENE, {"role": "user", "content": "最新一条短消息"})
+        original = store.active_history(SCENE)
+        async with ChatModel(config.model_settings("mind")) as mind:
+            await mind._client.aclose()
+            mind._client = httpx.AsyncClient(transport=httpx.MockTransport(slow), base_url="https://fixture.invalid/")
+            chat = Chat(config, persona, store, mind, now=lambda: START)
+            turn_id = store.start_turn(SCENE)
+            reserve = min(40, config.turn_timeout_seconds / 2)
+            async with asyncio.timeout(reserve + 1) as chat.turn_deadline:
+                prepared = await chat.prepare_context(turn_id, observed_at=START)
+                assert started.is_set() and not chat.turn_deadline.expired()
+                assert chat._recap_cooldown_until > START
+                assert "最新一条短消息" in str(prepared.messages)
+                assert store.active_history(SCENE) == original
