@@ -23,7 +23,7 @@ from ..memory.role_paths import require_bot_path
 from ..memory.sections import evidence, excerpt
 from ..memory.service import (MEMORY_ARGUMENTS, BrowseMemory, DeleteMemory, ForgetMemory, ReadMemory,
                               SearchMemory, WriteMemory)
-from .recap import estimate_text_request
+from .recap import estimate_content, estimate_text_request
 from ..models.client import ChatModel, ModelConnectionError, ModelHTTPError, ModelReply
 from ..models.request import request_model
 from ..models.slots import ModelSlots
@@ -48,6 +48,8 @@ RETRY_DELAY_SECONDS = 60
 ERROR_BACKOFF_SECONDS = 60
 MEMORY_PASS_SIZE = 50
 MEMORY_PREFIX_TOKENS = 12_000
+MEMORY_LOOKUP_TOKENS = 12_000
+MEMORY_LOOKUP_ROUNDS = 2
 EFFECT_BATCH = 10
 MEANING_BATCH = 20
 MAX_ITEMS = 20
@@ -100,6 +102,24 @@ class MemoryDraft:
         self.operations: list[dict] = []
         self.files: dict[str, str | None] = {}
         self.baselines: dict[str, str | None] = {}
+        self.full_reads: set[str] = set()
+        self.pending_reads: set[str] = set()
+        self.unresolved: set[str] = set()
+        self.lookups: set[tuple[str, int]] = set()
+        self.lookup_tokens = 0
+        self.lookup_rounds = 0
+        self.looked_up = False
+        self.lookup_closed = False
+
+    def end_round(self, short_on_time: bool) -> None:
+        # Parallel calls in one reply cannot have seen each other's results.
+        self.full_reads.update(self.pending_reads)
+        self.pending_reads.clear()
+        if self.looked_up:
+            self.lookup_rounds += 1
+            self.looked_up = False
+        if short_on_time or self.lookup_rounds >= MEMORY_LOOKUP_ROUNDS or self.lookup_tokens >= MEMORY_LOOKUP_TOKENS:
+            self.lookup_closed = True
 
     async def _record_baseline(self, path: str) -> str | None:
         if path not in self.baselines:
@@ -122,12 +142,12 @@ class MemoryDraft:
                 require_bot_path(item.path, self.memory.known_persona_ids(self.scene))
             if isinstance(item, ForgetMemory):
                 self.memory.store.check_message_records(self.scene, item.exclude_records)
-            if item.path not in self.files:
-                # The backend read also checks file type, path and symlink boundaries for new targets.
-                baseline = await self._record_baseline(item.path)
-                if baseline is None and isinstance(item, DeleteMemory):
-                    raise FileNotFoundError(item.path)
-            elif isinstance(item, DeleteMemory) and self.files[item.path] is None:
+            # A search can cache a baseline for conflict detection without disclosing its full text.
+            baseline = await self._record_baseline(item.path)
+            if isinstance(item, WriteMemory) and baseline is not None and item.path not in self.full_reads:
+                self.unresolved.add(item.path)
+                raise ValueError("未完整读取本群原文件，不能覆盖。请等 read 返回原文后再 write。")
+            if isinstance(item, DeleteMemory) and self.files.get(item.path, baseline) is None:
                 raise FileNotFoundError(item.path)
             if any(path.startswith(item.path + "/") for path, content in self.files.items() if content is not None):
                 raise IsADirectoryError(item.path)
@@ -135,7 +155,32 @@ class MemoryDraft:
                 raise NotADirectoryError(item.path)
             self.files[item.path] = item.content if isinstance(item, WriteMemory) else None
             self.operations.append(arguments)
+            if isinstance(item, WriteMemory):
+                self.unresolved.discard(item.path)
             return encode({"action": item.action, "path": item.path, "staged": True})
+
+        if self.lookup_closed:
+            return "本批查档已结束，请只整理已确认的内容。"
+        self.looked_up = True
+        # A file read depends only on edits to that file. A search can depend on any edit.
+        revision = len(self.operations)
+        if isinstance(item, ReadMemory):
+            revision = sum(op["path"] == item.path for op in self.operations) if item.scope == "scene" else 0
+        key = (item.model_dump_json(), revision)
+        if key in self.lookups:
+            return "本批已返回相同查询结果，请使用前面的内容。"
+        result = await self._lookup(item, arguments)
+        cost = estimate_content(result)
+        if self.lookup_tokens + cost > MEMORY_LOOKUP_TOKENS:
+            self.lookup_closed = True
+            return "查档额度不足，未返回该结果。请勿用片段覆盖原文。"
+        self.lookup_tokens += cost
+        self.lookups.add(key)
+        if isinstance(item, ReadMemory) and item.scope == "scene":
+            self.pending_reads.add(item.path)
+        return result
+
+    async def _lookup(self, item, arguments: dict) -> str:
         if isinstance(item, ReadMemory) and item.scope == "scene":
             if item.path in self.files:
                 content = self.files[item.path]
@@ -269,7 +314,7 @@ class SessionUpkeep:
         self._wake: dict[str, asyncio.Event] = {}
         self._force: dict[str, object] = {}
         # A due range may span several passes. Progress still comes only from committed jobs.
-        self._split_through: dict[str, int] = {}
+        self._memory_slices: dict[str, tuple[int, int]] = {}  # end sequence and pass size
         self._retry: set[str] = set()
         self._effect_retry: dict[str, int] = {}
         self._failures: dict[str, int] = {}
@@ -324,7 +369,7 @@ class SessionUpkeep:
     async def disable(self, scene: str, part: str) -> None:
         self.parts[part].discard(scene)
         if part == "memory":
-            self._split_through.pop(scene, None)
+            self._memory_slices.pop(scene, None)
         if any(scene in scenes for scenes in self.parts.values()):
             return
         worker = self._workers.pop(scene, None)
@@ -492,15 +537,21 @@ class SessionUpkeep:
                 # Test the configured trigger on the full candidate set before slicing.
                 # Otherwise an 80-message trigger could never fire on 50-message slices.
                 if "memory" in afters:
-                    boundary = self._split_through.get(scene)
-                    if boundary is not None and rows[0][0] <= boundary:
-                        rows = [row for row in rows if row[0] <= boundary]
-                        due = True
-                    elif boundary is not None:
-                        del self._split_through[scene]
-                    if due and len(rows) > MEMORY_PASS_SIZE:
-                        self._split_through[scene] = rows[-1][0]
-                        rows = rows[:MEMORY_PASS_SIZE]
+                    first = rows[0][0]
+                    limit = MEMORY_PASS_SIZE
+                    pending = self._memory_slices.get(scene)
+                    if pending is not None:
+                        if first <= pending[0]:
+                            boundary, limit = pending
+                            rows = [row for row in rows if row[0] <= boundary]
+                            due = True
+                        else:
+                            del self._memory_slices[scene]
+                    if retrying and self.memory.jobs.timed_out_twice(scene, first):
+                        limit = MEMORY_PASS_SIZE // 2
+                    if due and len(rows) > limit:
+                        self._memory_slices[scene] = (rows[-1][0], limit)
+                        rows = rows[:limit]
                 if due:
                     plan.rows = rows
                     plan.memory_after = afters.get("memory")
@@ -828,12 +879,21 @@ class SessionUpkeep:
         try:
             async with asyncio.timeout(ingest.timeout_seconds if memory else None) as deadline:
                 rounds = 0
+                reserve = min(45.0, ingest.timeout_seconds / 4) if memory else 0
                 while True:
+                    finishing = draft is not None and (out_of_steps or corrected)
                     async with self._model_slot(scene, deadline):
-                        reply = await request_model(self.config, self.store, self.mind, conversation, tools, scene=scene,
-                                                    role="upkeep", quick=True, notify=self.on_update)
+                        # Slot waits move the deadline. Only bound tool work after admission.
+                        cutoff = deadline.when() - reserve if memory and not finishing else None
+                        async with asyncio.timeout_at(cutoff):
+                            reply = await request_model(self.config, self.store, self.mind, conversation,
+                                                        [] if finishing else tools, scene=scene,
+                                                        role="upkeep", quick=True, notify=self.on_update)
                     conversation.append(reply.message)
                     if reply.tool_calls:
+                        if finishing:
+                            raise ValueError("整理收尾仍请求工具，不提交本批次")
+                        was_closed = draft is not None and draft.lookup_closed
                         rounds += 1
                         if rounds >= steps and out_of_steps:
                             raise RuntimeError(f"upkeep kept calling tools after {steps} rounds")
@@ -844,10 +904,23 @@ class SessionUpkeep:
                                 content, failed = await self._tool(call.name, call.arguments, begun, draft)
                                 failed_tools += failed
                             conversation.append({"role": "tool", "tool_call_id": call.id, "content": content})
-                        if rounds >= steps:
+                        if draft is not None:
+                            remaining = deadline.when() - asyncio.get_running_loop().time()
+                            draft.end_round(short_on_time=remaining <= 2 * reserve)
+                            begun.memory_job["details"].update(lookup_rounds=draft.lookup_rounds,
+                                                               lookup_tokens_estimate=draft.lookup_tokens)
+                            # Leave a write opportunity after the last lookup, then request only the result.
+                            if draft.lookup_closed and not was_closed and rounds + 1 < steps and remaining > reserve:
+                                conversation.append({"role": "user", "content":
+                                    "停止查档。只根据完整读过的原文或新事实完成必要写入，无需修改就直接返回 JSON。"})
+                            elif draft.lookup_closed:
+                                out_of_steps = True
+                        if rounds >= steps or out_of_steps:
                             out_of_steps = True
                             conversation.append({"role": "user", "content": "工具次数用完了，现在只输出整理结果的 JSON 对象。"})
                         continue
+                    if draft is not None and draft.unresolved:
+                        raise ValueError("存在未完整读取原文的覆盖请求，不提交本批次")
                     try:
                         results, dropped = parse_results(reply, batch_humans,
                                                          texts, entries, jargon_humans=humans, positions=keys,

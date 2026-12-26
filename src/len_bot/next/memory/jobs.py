@@ -181,6 +181,15 @@ class MemoryJobs:
         ).fetchall()
         return [row[0] for row in rows]
 
+    def timed_out_twice(self, scene: str, first: int) -> bool:
+        """Use the last two attempts, not unrelated failures or a different backlog."""
+        rows = self.db.execute(
+            "SELECT status,first_seq,error FROM memory_jobs WHERE scene=? ORDER BY id DESC LIMIT 2",
+            (scene,)).fetchall()
+        return len(rows) == 2 and all(
+            row["first_seq"] == first and row["status"] == "failed"
+            and (row["error"] or "").startswith("TimeoutError:") for row in rows)
+
     def latest(self, scene: str) -> dict | None:
         row = self.db.execute("SELECT * FROM memory_jobs WHERE scene=? ORDER BY id DESC LIMIT 1",
                               (scene,)).fetchone()

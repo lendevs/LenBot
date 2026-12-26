@@ -723,7 +723,8 @@ async def test_memory_draft_aborts_commit_when_target_changed_externally(tmp_pat
         replies = [turns._calls(write_call), _text({'expressions': [], 'terms': []})]
     else:
         replies = [
-            turns._calls(('memory', {'action': 'read', 'path': target}), write_call),
+            turns._calls(('memory', {'action': 'read', 'path': target})),
+            turns._calls(write_call),
             _text({'expressions': [], 'terms': []}),
         ]
     async with _upkeep(tmp_path, replies) as (upkeep, store, memory, forks, bodies):
@@ -769,6 +770,7 @@ async def test_memory_draft_search_records_baseline_and_blocks_stale_write(tmp_p
     write_call = ('memory', {'action': 'write', 'path': target, 'content': '基于旧搜索预览的草稿。', 'reason': '整理'})
     replies = [
         turns._calls(('memory', {'action': 'search', 'query': '草莓蛋糕'})),
+        turns._calls(('memory', {'action': 'read', 'path': target})),
         turns._calls(write_call),
         _text({'expressions': [], 'terms': []}),
     ]
@@ -890,3 +892,116 @@ async def test_memory_uses_own_prefix_for_large_history_or_retry(tmp_path, retry
         assert '旧会话前缀' not in str(messages)
         assert '本轮记录' in messages[-1]['content']
         assert memory.jobs.latest(SCENE)['status'] == 'complete'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('previous', 'shift', 'size'), [
+    ('TimeoutError:', 0, 25), ('ValueError:', 0, 50), ('TimeoutError:', 1, 50),
+])
+async def test_persisted_timeouts_only_shrink_the_pending_memory_range(tmp_path, previous, shift, size):
+    async with _upkeep(tmp_path, [_text({}) for _ in range(5)]) as (upkeep, store, memory, forks, bodies):
+        await upkeep.disable(SCENE, 'expressions')
+        await upkeep.disable(SCENE, 'jargon')
+        for i in range(100):
+            _receive(store, f'样本{i}', 70002, 60001 + i)
+        first = store.memory_messages(SCENE, 0, limit=1)[0][0]
+        jobs = memory.jobs
+        for start, error in [(first + shift, previous), (first, 'TimeoutError:')]:
+            jobs.status(jobs.create(SCENE, 'local', start, first + 49), 'failed', error)
+        end = store.max_message_seq(SCENE)
+        assert jobs.after(SCENE) == 0
+        for i in range(100 // size):
+            assert await upkeep._step(SCENE)
+            assert jobs.latest(SCENE)['details']['message_count'] == size
+            if i == 0:
+                for n in range(100):
+                    _receive(store, f'新记录{n}', 70002, 61001 + n)
+        assert jobs.after(SCENE) == end
+        upkeep.request(SCENE, 'memory')
+        assert await upkeep._step(SCENE)
+        assert jobs.latest(SCENE)['details']['message_count'] == 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['preview', 'same_reply', 'over_budget'])
+async def test_overwrite_requires_the_original_in_a_previous_reply(tmp_path, mode):
+    path = 'events/example.md'
+    read = ('memory', {'action': 'read', 'path': path})
+    write = ('memory', {'action': 'write', 'path': path, 'content': '新稿', 'reason': '更正'})
+    original = '原稿' * (7000 if mode == 'over_budget' else 1)
+    if mode == 'same_reply':
+        replies = [turns._calls(read, write)]
+    else:
+        lookup = ('memory', {'action': 'search', 'query': '原稿'}) if mode == 'preview' else read
+        replies = [turns._calls(lookup), turns._calls(write)]
+    async with _upkeep(tmp_path, [*replies, _text({})]) as (upkeep, store, memory, forks, bodies):
+        await memory.write(SCENE, path, original, '初始记录')
+        _group_messages(store)
+        upkeep.request(SCENE, 'memory')
+        assert await upkeep._step(SCENE)
+        assert memory.jobs.latest(SCENE)['status'] == 'failed'
+        assert memory.jobs.after(SCENE) == 0
+        assert (await memory.backend.read(SCENE, path)).content == original
+        if mode == 'over_budget':
+            feedback = [m['content'] for m in bodies()[1]['messages'] if m['role'] == 'tool']
+            assert len(feedback) == 1 and '原稿' not in feedback[0]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_read_leaves_one_write_round_and_a_tool_free_result(tmp_path):
+    path = 'events/example.md'
+    read = {'action': 'read', 'path': path}
+    write = {'action': 'write', 'path': path, 'content': '记录补全', 'reason': '更正'}
+    replies = [turns._calls(('memory', read)), turns._calls(('memory', dict(read, scope='scene'))),
+               turns._calls(('memory', write)), _text({})]
+    async with _upkeep(tmp_path, replies) as (upkeep, store, memory, forks, bodies):
+        await memory.write(SCENE, path, '已有原稿', '初始记录')
+        _group_messages(store)
+        upkeep.request(SCENE, 'memory')
+        assert await upkeep._step(SCENE)
+        job = memory.jobs.latest(SCENE)
+        assert job['status'] == 'complete'
+        assert job['details']['lookup_rounds'] == 2
+        assert 0 < job['details']['lookup_tokens_estimate'] <= 12000
+        assert not bodies()[-1].get('tools')
+        results = [m['content'] for m in bodies()[-1]['messages'] if m['role'] == 'tool']
+        assert sum('已有原稿' in result for result in results) == 1
+        assert (await memory.backend.read(SCENE, path)).content == '记录补全'
+
+
+@pytest.mark.asyncio
+async def test_lookup_budget_is_shared_by_files_and_a_blocked_write_can_be_corrected(tmp_path):
+    path = 'events/a.md'
+    other = 'events/b.md'
+    write = ('memory', {'action': 'write', 'path': path, 'content': '修正', 'reason': '更新'})
+    replies = [turns._calls(write), turns._calls(*[('memory', {'action': 'read', 'path': p}) for p in (path, other)]),
+               turns._calls(write), _text({})]
+    async with _upkeep(tmp_path, replies) as (upkeep, store, memory, forks, bodies):
+        await memory.write(SCENE, path, '甲' * 7000, '初始记录')
+        await memory.write(SCENE, other, '乙' * 7000, '初始记录')
+        _group_messages(store)
+        upkeep.request(SCENE, 'memory')
+        assert await upkeep._step(SCENE)
+        job = memory.jobs.latest(SCENE)
+        assert job['status'] == 'complete' and len(job['details']['writes']) == 1
+        results = [m['content'] for m in bodies()[-1]['messages'] if m['role'] == 'tool']
+        assert '甲' * 7000 in results[1] and '乙' not in results[2]
+        assert (await memory.backend.read(SCENE, path)).content == '修正'
+
+
+@pytest.mark.asyncio
+async def test_lookup_limit_never_returns_a_third_file_or_loops_forever(tmp_path):
+    paths = ['events/a.md', 'events/b.md', 'events/c.md']
+    replies = [turns._calls(('memory', {'action': 'read', 'path': path})) for path in paths]
+    async with _upkeep(tmp_path, [*replies, _text({})]) as (upkeep, store, memory, forks, bodies):
+        for path in paths:
+            await memory.write(SCENE, path, f'原文 {path}', '初始记录')
+        _group_messages(store)
+        upkeep.request(SCENE, 'memory')
+        assert await upkeep._step(SCENE)
+        assert memory.jobs.latest(SCENE)['status'] == 'complete'
+        assert len(bodies()) == 4 and not bodies()[-1].get('tools')
+        results = [m['content'] for m in bodies()[-1]['messages'] if m['role'] == 'tool']
+        assert len(results) == 3
+        assert '原文 events/a.md' in results[0] and '原文 events/b.md' in results[1]
+        assert '原文' not in results[2]
