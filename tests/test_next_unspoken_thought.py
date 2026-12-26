@@ -618,6 +618,24 @@ async def test_native_auto_recap_reserves_time_only_when_original_fits(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_late_optional_recap_does_not_hold_the_next_turn(tmp_path):
+    # A single oversized entry cannot be split. Planning it would set a persistent hold.
+    config, persona = _chat_config(tmp_path, trigger=4000, window=64000, max_output=512)
+    with Store(config.database, now=lambda: START) as store:
+        store.append(SCENE, {"role": "user", "content": "单条超长消息" * 1200})
+        async with ChatModel(config.model_settings("mind")) as mind:
+            chat = Chat(config, persona, store, mind, now=lambda: START)
+            turn_id = store.start_turn(SCENE)
+            async with asyncio.timeout(3) as chat.turn_deadline:
+                prepared = await chat.prepare_context(turn_id, observed_at=START)
+            assert prepared.input_tokens > 4000
+            assert chat.compaction_held_at is None
+            chat.turn_deadline = None
+            prepared = await chat.prepare_context(turn_id, observed_at=START)
+            assert chat.compaction_held_at == prepared.input_tokens
+
+
+@pytest.mark.asyncio
 async def test_optional_recap_timeout_keeps_history_and_outer_turn_alive(tmp_path, monkeypatch):
     config, persona = _chat_config(tmp_path, trigger=6500, window=64000, max_output=512)
     # Exercise the production deadline with a short test interval, not a five-second sleep.
