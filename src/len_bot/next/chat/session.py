@@ -46,6 +46,8 @@ RECALL_VECTOR_TIMEOUT_SECONDS = 0.75
 SEND_FAILURE_LIMIT = 2
 # Automatic recap backoff after transient provider failures when the uncompacted request still fits the window.
 RECAP_COOLDOWN_SECONDS = 300.0
+RECAP_MIN_SECONDS = 5.0
+MAX_REPLY_RESERVE_SECONDS = 40.0
 from ..memory.service import MemoryService, MemorySettings, recall_cues
 from ..reference.library import ReferenceLibrary
 from ..reference.tool import changes_notice
@@ -297,7 +299,7 @@ class Chat:
         return reply
 
     async def compact(self, turn_id: str, plan: CompactionPlan, *, strategy: bool = True,
-                      history: list[dict] | None = None) -> str:
+                      history: list[dict] | None = None, recap_deadline: float | None = None) -> str:
         """Run the selected compaction strategy and commit its completed recap.
 
         The native recap can continue the settled chat history with the same tools and reuse its
@@ -326,7 +328,9 @@ class Chat:
                     raise ContextBudgetError(
                         f"待压缩段的回想请求估算 {required} token，超过配置窗口 {window_tokens}，"
                         "请调大窗口或调小回想最大长度")
-            recap = (await self.request(turn_id, "recap", messages, tools, recap_target=plan)).text
+            # Bound the model work (including slot waits), never cancel a recap commit here.
+            async with asyncio.timeout_at(recap_deadline):
+                recap = (await self.request(turn_id, "recap", messages, tools, recap_target=plan)).text
         await self.store.call(self.store.commit_recap, self.config.scene, plan.through, recap)
         return recap
 
@@ -506,6 +510,15 @@ class Chat:
                 return prepared
             if fits_cooldown and self.store.now() < self._recap_cooldown_until:
                 return prepared
+            recap_deadline = None
+            if fits_cooldown and self.config.recap_plugin is None and self.turn_deadline is not None:
+                end = self.turn_deadline.when()
+                if end is not None:
+                    # Keep time for generation and tools, even on later calls of the same turn.
+                    reserve = min(MAX_REPLY_RESERVE_SECONDS, self.config.turn_timeout_seconds / 2)
+                    recap_deadline = end - reserve
+                    if recap_deadline - asyncio.get_running_loop().time() < RECAP_MIN_SECONDS:
+                        return prepared
             scale = token_scale
             try:
                 plan = plan_compaction(
@@ -523,7 +536,7 @@ class Chat:
                 )
                 # A cut into current entries needs the standalone request containing the full source.
                 history = [parts.system, *parts.history] if turn_floor_seq is None or plan.through <= turn_floor_seq else None
-                await self.compact(turn_id, plan, history=history)
+                await self.compact(turn_id, plan, history=history, recap_deadline=recap_deadline)
             except (ModelOutputLimitError, ContextBudgetError) as error:
                 # A recap that ran out of its allowance or budget keeps the existing recap and history; the
                 # turn goes on uncompacted while the request still fits the window.
